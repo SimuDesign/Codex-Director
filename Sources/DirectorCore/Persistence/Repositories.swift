@@ -7,19 +7,25 @@ public struct PersistedSessionBatch: Sendable {
     public let tokenSnapshots: [TokenUsageSnapshot]
     public let quotaSnapshots: [QuotaSnapshot]
     public let findings: [ReviewFinding]
+    /// Fixed categories observed in the newly parsed segment. Presence is
+    /// merged idempotently on append and replaced on a full parse in the same
+    /// transaction as the session row.
+    public let coverageDiagnostics: Set<SessionCoverageDiagnosticReason>
 
     public init(
         session: TaskSummary,
         calls: [InvocationEvent],
         tokenSnapshots: [TokenUsageSnapshot],
         quotaSnapshots: [QuotaSnapshot],
-        findings: [ReviewFinding]
+        findings: [ReviewFinding],
+        coverageDiagnostics: Set<SessionCoverageDiagnosticReason> = []
     ) {
         self.session = session
         self.calls = calls
         self.tokenSnapshots = tokenSnapshots
         self.quotaSnapshots = quotaSnapshots
         self.findings = findings
+        self.coverageDiagnostics = coverageDiagnostics
     }
 }
 

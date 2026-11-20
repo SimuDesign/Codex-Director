@@ -339,6 +339,10 @@ final class RedesignIntegrationAcceptanceTests: XCTestCase {
 
         let settingsSource = try sourceText("Sources/DirectorUI/DataStatus/SettingsView.swift")
         XCTAssertTrue(settingsSource.contains("settings.diagnostics.limitations"))
+        XCTAssertTrue(settingsSource.contains("coverageReasonSessionCounts"))
+        XCTAssertTrue(settingsSource.contains("accountUsageRefreshDiagnostics"))
+        XCTAssertTrue(settingsSource.contains("settings.diagnostics.reason.legacy"))
+        XCTAssertTrue(settingsSource.contains("settings.diagnostics.quotaFailure.timedOut"))
         XCTAssertTrue(settingsSource.contains("Missing timestamps and unresolved capabilities"))
         XCTAssertTrue(settingsSource.contains("unassociated projects remain in overall totals but not project-specific views"))
 

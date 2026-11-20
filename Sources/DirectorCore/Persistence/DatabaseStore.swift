@@ -228,6 +228,23 @@ public actor DatabaseStore {
     public func replaceSession(_ batch: PersistedSessionBatch, resetExisting: Bool = false) async throws {
         try validateBatch(batch)
         try inTransaction { _ in
+            var coverageDiagnostics = batch.coverageDiagnostics
+            if !resetExisting {
+                let prior = try connection.prepare("SELECT coverage FROM sessions WHERE id = ?")
+                prior.bind(batch.session.id, at: 1)
+                let priorWasPartial = try prior.step() == .row && prior.columnText(0) == CoverageState.partial.rawValue
+                if priorWasPartial {
+                    let known = try connection.prepare(
+                        "SELECT 1 FROM session_coverage_diagnostics WHERE session_id = ? LIMIT 1"
+                    )
+                    known.bind(batch.session.id, at: 1)
+                    if try known.step() != .row {
+                        // The stored partial row predates reason tracking. Its
+                        // unknown cause remains visible after a later append.
+                        coverageDiagnostics.insert(.legacyUnknown)
+                    }
+                }
+            }
             if resetExisting {
                 let deleteCalls = try connection.prepare("DELETE FROM calls WHERE session_id = ?")
                 deleteCalls.bind(batch.session.id, at: 1)
@@ -235,6 +252,11 @@ public actor DatabaseStore {
                 let deleteTokens = try connection.prepare("DELETE FROM token_usage_snapshots WHERE session_id = ?")
                 deleteTokens.bind(batch.session.id, at: 1)
                 _ = try deleteTokens.step()
+                let deleteCoverageDiagnostics = try connection.prepare(
+                    "DELETE FROM session_coverage_diagnostics WHERE session_id = ?"
+                )
+                deleteCoverageDiagnostics.bind(batch.session.id, at: 1)
+                _ = try deleteCoverageDiagnostics.step()
             }
 
             let session = batch.session
@@ -252,6 +274,20 @@ public actor DatabaseStore {
             sessionStatement.bind(session.parserVersion, at: 7)
             sessionStatement.bind(session.sourceFileID, at: 8)
             _ = try sessionStatement.step()
+
+            let coverageDiagnosticStatement = try connection.prepare(
+                """
+                INSERT OR IGNORE INTO session_coverage_diagnostics (session_id, reason)
+                VALUES (?,?)
+                """
+            )
+            for reason in SessionCoverageDiagnosticReason.allCases {
+                guard coverageDiagnostics.contains(reason) else { continue }
+                coverageDiagnosticStatement.bind(session.id, at: 1)
+                coverageDiagnosticStatement.bind(reason.rawValue, at: 2)
+                _ = try coverageDiagnosticStatement.step()
+                try coverageDiagnosticStatement.reset()
+            }
 
             // Calls: INSERT OR REPLACE by stable call id.
             let callStatement = try connection.prepare(
@@ -458,7 +494,7 @@ public actor DatabaseStore {
     public func deleteAllData() throws {
         try connection.beginTransactionOrThrow()
         do {
-            for table in ["calls", "token_usage_snapshots", "quota_snapshots", "resource_provenance", "resource_relations", "projects", "discovery_sources", "review_findings", "index_checkpoints", "sessions", "resources", "parser_versions"] {
+            for table in ["calls", "token_usage_snapshots", "session_coverage_diagnostics", "quota_snapshots", "resource_provenance", "resource_relations", "projects", "discovery_sources", "review_findings", "index_checkpoints", "sessions", "resources", "parser_versions"] {
                 guard connection.exec("DROP TABLE IF EXISTS \(table)") else {
                     throw SQLiteError.statementFailed(connection.lastErrorMessage())
                 }
@@ -1494,19 +1530,49 @@ public actor DatabaseStore {
         let readCancellation = cancellation ?? SQLiteCancellationToken(timeout: .seconds(5))
         return try connection.performReadSnapshot(cancellation: readCancellation) {
             let metadata = try self.fetchPresentationIndexMetadata()
+            let hasCoverageDiagnostics = try self.tableExists("session_coverage_diagnostics")
+            let reasonColumns = hasCoverageDiagnostics
+                ? """
+                  , (SELECT COUNT(*) FROM session_coverage_diagnostics d JOIN sessions s ON s.id = d.session_id WHERE s.coverage = 'partial' AND d.reason = 'decoder')
+                  , (SELECT COUNT(*) FROM session_coverage_diagnostics d JOIN sessions s ON s.id = d.session_id WHERE s.coverage = 'partial' AND d.reason = 'unrecognized-event')
+                  , (SELECT COUNT(*) FROM session_coverage_diagnostics d JOIN sessions s ON s.id = d.session_id WHERE s.coverage = 'partial' AND d.reason = 'invocation-extraction')
+                  , (SELECT COUNT(*) FROM session_coverage_diagnostics d JOIN sessions s ON s.id = d.session_id WHERE s.coverage = 'partial' AND d.reason = 'token-usage')
+                  , ((SELECT COUNT(*) FROM session_coverage_diagnostics d JOIN sessions s ON s.id = d.session_id WHERE s.coverage = 'partial' AND d.reason = 'legacy-unknown')
+                     + (SELECT COUNT(*) FROM sessions s WHERE s.coverage = 'partial' AND NOT EXISTS (SELECT 1 FROM session_coverage_diagnostics d WHERE d.session_id = s.id)))
+                  """
+                : ""
             let statement = try connection.prepare(
-                "SELECT (SELECT COUNT(*) FROM review_findings WHERE rule_id = 'rule.parser-coverage'), (SELECT COUNT(*) FROM sessions WHERE coverage = 'partial'), (SELECT COUNT(*) FROM sessions)"
+                "SELECT (SELECT COUNT(*) FROM review_findings WHERE rule_id = 'rule.parser-coverage'), (SELECT COUNT(*) FROM sessions WHERE coverage = 'partial'), (SELECT COUNT(*) FROM sessions)\(reasonColumns)"
             )
             guard try statement.step() == .row else {
                 return PresentationDiagnosticsSummary(metadata: metadata, parserCoverageFindingCount: 0, partialCoverageSessionCount: 0, sessionCount: 0)
             }
+            let partialSessionCount = statement.columnInt(1)
+            let coverageReasonSessionCounts = hasCoverageDiagnostics
+                ? SessionCoverageDiagnosticCounts(
+                    decoder: statement.columnInt(3),
+                    unrecognizedEvent: statement.columnInt(4),
+                    invocationExtraction: statement.columnInt(5),
+                    tokenUsage: statement.columnInt(6),
+                    legacyUnknown: statement.columnInt(7)
+                )
+                : SessionCoverageDiagnosticCounts(legacyUnknown: partialSessionCount)
             return PresentationDiagnosticsSummary(
                 metadata: metadata,
                 parserCoverageFindingCount: statement.columnInt(0),
-                partialCoverageSessionCount: statement.columnInt(1),
-                sessionCount: statement.columnInt(2)
+                partialCoverageSessionCount: partialSessionCount,
+                sessionCount: statement.columnInt(2),
+                coverageReasonSessionCounts: coverageReasonSessionCounts
             )
         }
+    }
+
+    private func tableExists(_ name: String) throws -> Bool {
+        let statement = try connection.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
+        )
+        statement.bind(name, at: 1)
+        return try statement.step() == .row
     }
 
     /// Loads a bounded set of findings for the explicit review/detail path.

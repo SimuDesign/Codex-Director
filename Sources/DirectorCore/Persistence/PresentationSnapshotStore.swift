@@ -42,7 +42,7 @@ public actor PresentationSnapshotStore {
     public func write(_ snapshot: PresentationSnapshot, permit: WritePermit) throws {
         guard permit.revision == revision, permit.identity == snapshot.identity,
               activeIdentity == permit.identity, revokedIdentity?.databaseEpoch != permit.identity.databaseEpoch else { throw StoreError.staleIdentity }
-        try writeData(preservingScheduleIfNeeded(snapshot))
+        try writeData(preservingConcurrentFieldsIfNeeded(snapshot))
     }
 
     public func write(_ snapshot: PresentationSnapshot, expectedIdentity: PresentationIdentity? = nil, generation: Int64? = nil) throws {
@@ -57,7 +57,7 @@ public actor PresentationSnapshotStore {
             if FileManager.default.fileExists(atPath: url.path) { throw StoreError.staleIdentity }
             revision += 1; activeIdentity = snapshot.identity
         }
-        try writeData(preservingScheduleIfNeeded(snapshot))
+        try writeData(preservingConcurrentFieldsIfNeeded(snapshot))
     }
 
     private func writeData(_ snapshot: PresentationSnapshot) throws {
@@ -74,14 +74,28 @@ public actor PresentationSnapshotStore {
         } catch { try? FileManager.default.removeItem(at: temporary); throw StoreError.atomicWriteFailed }
     }
 
-    private func preservingScheduleIfNeeded(_ snapshot: PresentationSnapshot) -> PresentationSnapshot {
+    /// Full projections and account-only writes can finish in either order.
+    /// Preserve independently newer account evidence and scheduler metadata so
+    /// a delayed full snapshot cannot overwrite either field with older/nil
+    /// values. Clearing account usage remains owned by cache deletion.
+    private func preservingConcurrentFieldsIfNeeded(_ snapshot: PresentationSnapshot) -> PresentationSnapshot {
         let existing: PresentationSnapshot?
         do { existing = try read() } catch { return snapshot }
         guard let existing,
-              existing.identity.databaseEpoch == snapshot.identity.databaseEpoch,
-              let schedule = existing.refreshSchedule else { return snapshot }
-        if let incoming = snapshot.refreshSchedule {
-            guard schedule.revision > incoming.revision else { return snapshot }
+              existing.identity.databaseEpoch == snapshot.identity.databaseEpoch else { return snapshot }
+
+        let schedule: PresentationRefreshSchedule? = {
+            guard let current = existing.refreshSchedule else { return snapshot.refreshSchedule }
+            guard let incoming = snapshot.refreshSchedule else { return current }
+            return current.revision > incoming.revision ? current : incoming
+        }()
+        let accountUsage: CodexAccountUsageSnapshot? = {
+            guard let current = existing.accountUsage else { return snapshot.accountUsage }
+            guard let incoming = snapshot.accountUsage else { return current }
+            return current.capturedAt >= incoming.capturedAt ? current : incoming
+        }()
+        guard schedule != snapshot.refreshSchedule || accountUsage != snapshot.accountUsage else {
+            return snapshot
         }
         return PresentationSnapshot(
             schemaVersion: snapshot.schemaVersion,
@@ -94,11 +108,50 @@ public actor PresentationSnapshotStore {
             statisticsThrough: snapshot.statisticsThrough,
             quota: snapshot.quota,
             home: snapshot.home,
-            accountUsage: snapshot.accountUsage,
+            accountUsage: accountUsage,
             failureCount: snapshot.failureCount,
             nextRetryAt: snapshot.nextRetryAt,
             refreshSchedule: schedule
         )
+    }
+
+    /// Atomically updates only the independent account-allowance field. The
+    /// current payload's identity, classification, projection, and scheduler
+    /// fields are copied inside this actor, so concurrent full writers cannot
+    /// be lost by an account read/modify/write gap.
+    public func updateAccountUsage(
+        _ accountUsage: CodexAccountUsageSnapshot,
+        permit: WritePermit
+    ) throws {
+        guard let existing = try read() else { return }
+        guard let activeIdentity,
+              permit.revision == revision,
+              permit.identity == activeIdentity,
+              activeIdentity.databaseEpoch == existing.identity.databaseEpoch,
+              revokedIdentity?.databaseEpoch != existing.identity.databaseEpoch else {
+            throw StoreError.staleIdentity
+        }
+        if let current = existing.accountUsage,
+           current.capturedAt >= accountUsage.capturedAt {
+            return
+        }
+        let updated = PresentationSnapshot(
+            schemaVersion: existing.schemaVersion,
+            identity: existing.identity,
+            classificationRevision: existing.classificationRevision,
+            window: existing.window,
+            generatedAt: existing.generatedAt,
+            lastSourceCheckAt: existing.lastSourceCheckAt,
+            lastIndexCompletedAt: existing.lastIndexCompletedAt,
+            statisticsThrough: existing.statisticsThrough,
+            quota: existing.quota,
+            home: existing.home,
+            accountUsage: accountUsage,
+            failureCount: existing.failureCount,
+            nextRetryAt: existing.nextRetryAt,
+            refreshSchedule: existing.refreshSchedule
+        )
+        try writeData(updated)
     }
 
     private func validate(_ snapshot: PresentationSnapshot) throws {

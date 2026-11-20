@@ -231,6 +231,84 @@ final class PresentationSnapshotStoreTests: XCTestCase {
         XCTAssertFalse(encoded.localizedCaseInsensitiveContains("token"))
     }
 
+    func testAtomicAccountUsageUpdatePreservesProjectionAndRejectsStalePermit() async throws {
+        let file = url(); defer { try? FileManager.default.removeItem(at: file) }
+        let identity = PresentationIdentity(databaseEpoch: "account-atomic", dataGeneration: 1)
+        let home = PresentationHomeSummary(
+            customAgents: 1, customAgentsGlobal: 1, customAgentsProject: 0,
+            customSkills: 0, customSkillsGlobal: 0, customSkillsProject: 0,
+            installedSkills: 0, installedSkillsIndependent: 0,
+            installedSkillsPluginProvided: 0, installedPlugins: 0, enabledPlugins: 0
+        )
+        let base = makeSnapshot(identity: identity, home: home)
+        let store = PresentationSnapshotStore(url: file)
+        let permit = await store.activate(identity: identity)
+        try await store.write(base, permit: permit)
+        let account = try CodexAccountUsageSnapshot(
+            weeklyRemainingPercent: 76,
+            weeklyResetsAt: Date(timeIntervalSince1970: 2_100_000),
+            resetCreditCount: 1,
+            capturedAt: Date(timeIntervalSince1970: 2_000_000)
+        )
+
+        try await store.updateAccountUsage(account, permit: permit)
+
+        let loaded = try await store.read()
+        XCTAssertEqual(loaded?.identity, base.identity)
+        XCTAssertEqual(loaded?.classificationRevision, base.classificationRevision)
+        XCTAssertEqual(loaded?.window, base.window)
+        XCTAssertEqual(loaded?.home, home)
+        XCTAssertEqual(loaded?.accountUsage, account)
+
+        let nextIdentity = PresentationIdentity(databaseEpoch: identity.databaseEpoch, dataGeneration: 2)
+        _ = await store.activate(identity: nextIdentity)
+        do {
+            try await store.updateAccountUsage(account, permit: permit)
+            XCTFail("a revoked account permit updated the cache")
+        } catch PresentationSnapshotStore.StoreError.staleIdentity { }
+    }
+
+    func testDelayedFullProjectionCannotOverwriteNewerAccountUsageWithNilOrOlderData() async throws {
+        let file = url(); defer { try? FileManager.default.removeItem(at: file) }
+        let identity = PresentationIdentity(databaseEpoch: "account-monotonic", dataGeneration: 1)
+        let store = PresentationSnapshotStore(url: file)
+        let permit = await store.activate(identity: identity)
+        let base = makeSnapshot(identity: identity)
+        try await store.write(base, permit: permit)
+        let newer = try CodexAccountUsageSnapshot(
+            weeklyRemainingPercent: 76,
+            weeklyResetsAt: Date(timeIntervalSince1970: 2_100_000),
+            resetCreditCount: nil,
+            capturedAt: Date(timeIntervalSince1970: 2_000_000)
+        )
+        try await store.updateAccountUsage(newer, permit: permit)
+
+        // This projection was assembled before the account read completed.
+        // Its nil field must not clear independently newer account evidence.
+        try await store.write(base, permit: permit)
+        let afterNilProjection = try await store.read()
+        XCTAssertEqual(afterNilProjection?.accountUsage, newer)
+
+        let older = try CodexAccountUsageSnapshot(
+            weeklyRemainingPercent: 75,
+            weeklyResetsAt: Date(timeIntervalSince1970: 2_100_000),
+            resetCreditCount: nil,
+            capturedAt: Date(timeIntervalSince1970: 1_999_000)
+        )
+        let staleFull = PresentationSnapshot(
+            identity: base.identity,
+            classificationRevision: base.classificationRevision,
+            window: base.window,
+            generatedAt: base.generatedAt,
+            statisticsThrough: base.statisticsThrough,
+            home: base.home,
+            accountUsage: older
+        )
+        try await store.write(staleFull, permit: permit)
+        let afterOlderProjection = try await store.read()
+        XCTAssertEqual(afterOlderProjection?.accountUsage, newer)
+    }
+
     func testLegacyV1QuotaProjectionDecodesWithoutShortWindow() throws {
         let legacy = Data(#"{"id":"source","name":"Synthetic","rawDisplayName":"Synthetic","current":null,"daily":[]}"#.utf8)
         let decoded = try JSONDecoder().decode(QuotaOverviewSourceSnapshot.self, from: legacy)

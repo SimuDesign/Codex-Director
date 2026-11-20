@@ -129,6 +129,7 @@ public final class DirectorAppModel: ObservableObject {
     @Published public private(set) var accountUsageSnapshot: CodexAccountUsageSnapshot?
     @Published public private(set) var accountUsageError: String?
     @Published public private(set) var accountUsageReadRevision: UInt64 = 0
+    @Published public private(set) var accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics()
     @Published public private(set) var capabilityFolderProjection: CapabilityFolderProjection
     @Published public private(set) var capabilityFolderPreferencesState: CapabilityFolderPreferencesState
     @Published public private(set) var capabilityFolderError: String?
@@ -209,19 +210,11 @@ public final class DirectorAppModel: ObservableObject {
     /// trustworthy reading. The main window may be closed during this call.
     @discardableResult
     public func refreshMenuBarIfNeeded() async -> RefreshOutcome {
+        guard !isDeletingDerivedData else { return .cancelled }
         guard menuBarEnabled, accountUsageNeedsRefresh else { return .notDue }
-        let before = accountUsageReadRevision
-        let outcome = await requestAccountUsageRefresh(force: true, reason: .menuBar)
-        if accountUsageReadRevision != before {
-            accountUsageRefreshScheduler?.recordExternalResult(
-                accountUsageSnapshot?.hasUsableAllowance == false ? .unavailable : .succeeded
-            )
-        } else if outcome == .cancelled {
-            accountUsageRefreshScheduler?.recordExternalResult(.cancelled)
-        } else {
-            accountUsageRefreshScheduler?.recordExternalResult(.failed)
-        }
-        return outcome
+        return Self.refreshOutcome(
+            for: await requestAccountUsageRefresh(reason: .menuBar)
+        )
     }
 
     /// Explicit menu-bar action: runs the same full manual refresh as the
@@ -229,33 +222,35 @@ public final class DirectorAppModel: ObservableObject {
     @discardableResult
     public func refreshDataFromMenuBar() async -> RefreshOutcome {
         guard !isDeletingDerivedData else { return .cancelled }
-        var domains = Set<RefreshDomain>()
+        var localDomains = Set<RefreshDomain>()
         if hasDerivedDatabase {
-            domains.formUnion([.quota, .directory])
+            localDomains.formUnion([.quota, .directory])
         }
+        guard accountUsageReading != nil || !localDomains.isEmpty else { return .cancelled }
+
         if accountUsageReading != nil {
-            domains.insert(.accountUsage)
+            async let accountResult = requestAccountUsageRefresh(reason: .manual)
+            guard !localDomains.isEmpty else {
+                return Self.refreshOutcome(for: await accountResult)
+            }
+            let localOutcome = await ensurePresentationRefreshCoordinator().request(RefreshRequest(
+                domains: localDomains,
+                reason: .manual,
+                force: true,
+                sourceIntent: true
+            ))
+            _ = await accountResult
+            // Account allowance is optional to a full local refresh. Preserve
+            // the local outcome while the account lane reports its own status.
+            return localOutcome
         }
-        guard !domains.isEmpty else { return .cancelled }
-        let before = accountUsageReadRevision
-        let outcome = await ensurePresentationRefreshCoordinator().request(RefreshRequest(
-            domains: domains,
+
+        return await ensurePresentationRefreshCoordinator().request(RefreshRequest(
+            domains: localDomains,
             reason: .manual,
             force: true,
             sourceIntent: hasDerivedDatabase
         ))
-        if accountUsageReading != nil {
-            if accountUsageReadRevision != before {
-                accountUsageRefreshScheduler?.recordExternalResult(
-                    accountUsageSnapshot?.hasUsableAllowance == false ? .unavailable : .succeeded
-                )
-            } else if outcome == .cancelled {
-                accountUsageRefreshScheduler?.recordExternalResult(.cancelled)
-            } else {
-                accountUsageRefreshScheduler?.recordExternalResult(.failed)
-            }
-        }
-        return outcome
     }
 
     private var accountUsageNeedsRefresh: Bool {
@@ -279,17 +274,40 @@ public final class DirectorAppModel: ObservableObject {
     }
 
     @discardableResult
-    private func requestAccountUsageRefresh(force: Bool, reason: RefreshReason = .menuBar) async -> RefreshOutcome {
+    private func requestAccountUsageRefresh(reason: RefreshReason = .menuBar) async -> AccountUsageRefreshResult {
         guard accountUsageReading != nil else {
             accountUsageError = "account_usage_unavailable"
-            return .completed
+            publishAccountUsageFailure(.unavailable)
+            return .unavailable
         }
-        return await ensurePresentationRefreshCoordinator().request(RefreshRequest(
-            domains: [.accountUsage],
-            reason: reason,
-            force: force,
-            sourceIntent: false
-        ))
+        let intent: AccountUsageRequestCoordinator.Intent = reason == .accountUsageAutomatic
+            ? .passive
+            : .explicit
+        return await accountUsageRequestCoordinator.request(intent: intent) { [weak self] in
+            guard let self else { return .unavailable }
+            let lifecycle = self.lifecycleEpoch
+            let scheduler = self.accountUsageRefreshScheduler
+            let result = await self.executeAccountUsageRefresh(reason: reason)
+            guard lifecycle == self.lifecycleEpoch,
+                  self.accountUsageRefreshScheduler === scheduler else { return .cancelled }
+            scheduler?.recordCoordinatedResult(Self.schedulerResult(for: result))
+            return result
+        }
+    }
+
+    private static func refreshOutcome(for result: AccountUsageRefreshResult) -> RefreshOutcome {
+        result == .cancelled ? .cancelled : .completed
+    }
+
+    private static func schedulerResult(
+        for result: AccountUsageRefreshResult
+    ) -> AccountUsageRefreshScheduler.RefreshResult {
+        switch result {
+        case .succeeded: return .succeeded
+        case .failed: return .failed
+        case .cancelled: return .cancelled
+        case .unavailable: return .unavailable
+        }
     }
 
     internal static func refreshIsActive(isIndexing: Bool, phase: RefreshPhase?) -> Bool {
@@ -354,6 +372,8 @@ public final class DirectorAppModel: ObservableObject {
     public private(set) var presentationSnapshotStore: PresentationSnapshotStore?
     public private(set) var accountUsageReading: CodexAccountUsageReading?
     private var accountUsageRefreshScheduler: AccountUsageRefreshScheduler?
+    private let accountUsageRequestCoordinator = AccountUsageRequestCoordinator()
+    private var accountUsageAttemptSequence: UInt64 = 0
     @Published public private(set) var quotaOverviewSnapshot: QuotaOverviewSnapshot?
     @Published public private(set) var presentationHomeSummary: PresentationHomeSummary?
 
@@ -833,8 +853,15 @@ public final class DirectorAppModel: ObservableObject {
         normalPresentationRefreshDeferred = false
         sourceMonitorGeneration &+= 1
         hasLoadedInitialData = false
+        accountUsageAttemptSequence &+= 1
+        accountUsageRequestCoordinator.cancelAll()
         accountUsageRefreshScheduler?.stop()
         accountUsageRefreshScheduler = nil
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: accountUsageSnapshot?.hasUsableAllowance == true
+                ? accountUsageSnapshot?.capturedAt
+                : nil
+        )
         presentationRefreshCoordinator?.cancel()
         presentationRefreshCoordinator = nil
     }
@@ -859,6 +886,9 @@ public final class DirectorAppModel: ObservableObject {
             },
             cancelScheduledRefresh: { [weak self] in
                 self?.cancelScheduledAccountUsageRefresh()
+            },
+            deadlineChange: { [weak self] deadline in
+                self?.publishAccountUsageNextDeadline(deadline)
             }
         )
         accountUsageRefreshScheduler = scheduler
@@ -866,7 +896,7 @@ public final class DirectorAppModel: ObservableObject {
     }
 
     private func cancelScheduledAccountUsageRefresh() {
-        presentationRefreshCoordinator?.cancelScheduledAccountUsage()
+        accountUsageRequestCoordinator.cancelPassive()
     }
 
     private func revokePresentationCache() {
@@ -1028,7 +1058,10 @@ public final class DirectorAppModel: ObservableObject {
 
     public func setSystemSleeping(_ value: Bool) {
         isSystemSleeping = value
-        if value { suspendPendingAutomaticWorkIfHidden() }
+        if value {
+            cancelScheduledAccountUsageRefresh()
+            suspendPendingAutomaticWorkIfHidden()
+        }
         else {
             forEachVisibleQuotaHistoryController { $0.checkClockAndRefresh() }
             let needsLegacyQuotaRepair = quotaOverviewSnapshot?.hasCurrentDailyUsageAlgorithm == false
@@ -2203,17 +2236,39 @@ public final class DirectorAppModel: ObservableObject {
         domains: Set<RefreshDomain> = [.quota, .directory]
     ) async -> RefreshOutcome {
         guard hasDerivedDatabase, !isDeletingDerivedData else { return .cancelled }
-        if (reason == .automatic || reason == .startup) && (visibleWindowIDs.isEmpty || isSystemSleeping) {
+        let localDomains = domains.subtracting([.accountUsage])
+        if !localDomains.isEmpty,
+           (reason == .automatic || reason == .startup),
+           (visibleWindowIDs.isEmpty || isSystemSleeping) {
             return .cancelled
         }
         let effectiveForce = force || reason == .manual
-        return await ensurePresentationRefreshCoordinator().request(
+        guard domains.contains(.accountUsage), accountUsageReading != nil else {
+            return await ensurePresentationRefreshCoordinator().request(
+                RefreshRequest(
+                    domains: localDomains,
+                    reason: reason,
+                    force: effectiveForce
+                )
+            )
+        }
+
+        let accountReason: RefreshReason = reason == .automatic
+            ? .accountUsageAutomatic
+            : reason
+        async let accountResult = requestAccountUsageRefresh(reason: accountReason)
+        guard !localDomains.isEmpty else {
+            return Self.refreshOutcome(for: await accountResult)
+        }
+        let localOutcome = await ensurePresentationRefreshCoordinator().request(
             RefreshRequest(
-                domains: domains,
+                domains: localDomains,
                 reason: reason,
                 force: effectiveForce
             )
         )
+        _ = await accountResult
+        return localOutcome
     }
 
     private func ensurePresentationRefreshCoordinator() -> RefreshCoordinator {
@@ -2240,18 +2295,6 @@ public final class DirectorAppModel: ObservableObject {
                     || request.domains.contains(.detail)
                 if needsPresentation {
                     try await self.refreshStartupProjection()
-                }
-                if request.domains.contains(.accountUsage) {
-                    // This is deliberately immediately before the reader,
-                    // after the shared coordinator has coalesced all waiters.
-                    // A scheduled account request must not cross a lock,
-                    // sleep, Low Power Mode, or menu-bar disable transition.
-                    if request.reason == .accountUsageAutomatic {
-                        guard await self.accountUsageRefreshScheduler?.isCurrentlyEligible == true else {
-                            return .cancelled
-                        }
-                    }
-                    try await self.refreshAccountUsage()
                 }
                 return .completed
             } catch is CancellationError {
@@ -2812,6 +2855,15 @@ public final class DirectorAppModel: ObservableObject {
         accountUsageSnapshot = snapshot.accountUsage
         accountUsageRefreshScheduler?.updateSnapshot(snapshot.accountUsage)
         accountUsageError = nil
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: snapshot.accountUsage?.hasUsableAllowance == true
+                ? snapshot.accountUsage?.capturedAt
+                : nil,
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: nil,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
         presentationHomeSummary = snapshot.home
         statisticsWindow = snapshot.window
         hasComputedStatistics = snapshot.quota != nil
@@ -2939,6 +2991,12 @@ public final class DirectorAppModel: ObservableObject {
         accountUsageSnapshot = nil
         accountUsageRefreshScheduler?.updateSnapshot(nil)
         accountUsageError = nil
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: accountUsageRefreshDiagnostics.failureCategory,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
         presentationHomeSummary = nil
         recentCapabilityStats = []
         folderUsagePeriods = nil
@@ -3315,32 +3373,79 @@ public final class DirectorAppModel: ObservableObject {
         scheduleHomeRankingUpgradeIfNeeded()
     }
 
-    /// Reads and publishes only the sanitized account quota DTO. A failed
-    /// account read is local to this domain: the last unexpired snapshot and
-    /// any successful capability projection remain intact.
-    private func refreshAccountUsage() async throws {
+    /// Reads and publishes only the sanitized account quota DTO. This lane is
+    /// independent of source/projection work, and the reader's timeout is the
+    /// sole execution deadline. Failures and incomplete responses retain the
+    /// last usable snapshot rather than replacing it with unknown data.
+    private func executeAccountUsageRefresh(reason: RefreshReason) async -> AccountUsageRefreshResult {
+        guard !isDeletingDerivedData else { return .cancelled }
+        if reason == .accountUsageAutomatic {
+            // Re-check immediately before launching the child. A passive task
+            // admitted before lock/sleep/Low Power Mode must not cross it.
+            guard menuBarEnabled,
+                  !isSystemSleeping,
+                  accountUsageRefreshScheduler?.isCurrentlyEligible == true else {
+                return .cancelled
+            }
+        }
         guard let reader = accountUsageReading else {
             accountUsageError = "account_usage_unavailable"
-            return
+            publishAccountUsageFailure(.unavailable)
+            return .unavailable
         }
+
+        accountUsageAttemptSequence &+= 1
+        let attempt = accountUsageAttemptSequence
+        let lifecycle = lifecycleEpoch
+        publishAccountUsageAttemptStarted(at: nowProvider())
+
         do {
             let snapshot = try await reader.read()
             try Task.checkCancellation()
-            accountUsageSnapshot = snapshot
+            guard attempt == accountUsageAttemptSequence,
+                  lifecycle == lifecycleEpoch,
+                  !isDeletingDerivedData else { return .cancelled }
+
             accountUsageReadRevision &+= 1
-            accountUsageError = snapshot.hasUsableAllowance == false
-                ? "account_usage_incomplete"
-                : nil
+            guard snapshot.hasUsableAllowance(at: nowProvider()) else {
+                accountUsageError = "account_usage_incomplete"
+                publishAccountUsageFailure(.incomplete)
+                return .unavailable
+            }
+
+            accountUsageSnapshot = snapshot
+            accountUsageError = nil
+            publishAccountUsageSuccess(at: snapshot.capturedAt)
             accountUsageRefreshScheduler?.updateSnapshot(snapshot)
             await writeAccountUsageCache(snapshot)
-        } catch let error as CodexAccountUsageReadError where error == .cancelled {
-            accountUsageError = "account_usage_cancelled"
-            throw CancellationError()
-        } catch is CancellationError {
-            accountUsageError = "account_usage_cancelled"
-            throw CancellationError()
-        } catch {
+            return .succeeded
+        } catch let error as CodexAccountUsageReadError {
+            guard attempt == accountUsageAttemptSequence,
+                  lifecycle == lifecycleEpoch,
+                  !isDeletingDerivedData else { return .cancelled }
+            if error == .cancelled {
+                accountUsageError = "account_usage_cancelled"
+                publishAccountUsageFailure(.cancelled)
+                return .cancelled
+            }
             accountUsageError = "account_usage_unavailable"
+            let category = Self.accountUsageFailureCategory(for: error)
+            publishAccountUsageFailure(category)
+            return error == .unavailable ? .unavailable : .failed
+        } catch is CancellationError {
+            guard attempt == accountUsageAttemptSequence,
+                  lifecycle == lifecycleEpoch,
+                  !isDeletingDerivedData else { return .cancelled }
+            accountUsageError = "account_usage_cancelled"
+            publishAccountUsageFailure(.cancelled)
+            return .cancelled
+        } catch {
+            guard attempt == accountUsageAttemptSequence,
+                  lifecycle == lifecycleEpoch,
+                  !isDeletingDerivedData else { return .cancelled }
+            accountUsageError = "account_usage_unavailable"
+            publishAccountUsageFailure(.unknown)
+            return .failed
         }
     }
 
@@ -3348,16 +3453,70 @@ public final class DirectorAppModel: ObservableObject {
         guard menuBarEnabled,
               accountUsageReading != nil,
               !isSystemSleeping,
+              !isDeletingDerivedData,
               accountUsageRefreshScheduler?.isCurrentlyEligible == true else {
             return .cancelled
         }
-        let before = accountUsageReadRevision
-        let outcome = await requestAccountUsageRefresh(force: true, reason: .accountUsageAutomatic)
-        if accountUsageReadRevision != before {
-            return accountUsageSnapshot?.hasUsableAllowance == false ? .unavailable : .succeeded
+        _ = await requestAccountUsageRefresh(reason: .accountUsageAutomatic)
+        // The coalesced lane records the real result exactly once. Returning a
+        // cancellation here makes the scheduler finish its in-flight wrapper
+        // without incrementing failure backoff a second time.
+        return .cancelled
+    }
+
+    private static func accountUsageFailureCategory(
+        for error: CodexAccountUsageReadError
+    ) -> AccountUsageRefreshFailureCategory {
+        switch error {
+        case .unavailable: return .unavailable
+        case .launchFailed: return .launchFailed
+        case .timedOut: return .timedOut
+        case .cancelled: return .cancelled
+        case .outputTooLarge: return .outputTooLarge
+        case .malformedResponse: return .malformedResponse
+        case .protocolError: return .protocolError
+        case .invalidValue: return .invalidValue
         }
-        if outcome == .cancelled { return .cancelled }
-        return accountUsageReading == nil ? .unavailable : .failed
+    }
+
+    private func publishAccountUsageAttemptStarted(at date: Date) {
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: accountUsageRefreshDiagnostics.lastSuccessfulAt,
+            latestAttemptAt: date,
+            failureCategory: nil,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: true
+        )
+    }
+
+    private func publishAccountUsageSuccess(at date: Date) {
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: date,
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: nil,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
+    }
+
+    private func publishAccountUsageFailure(_ category: AccountUsageRefreshFailureCategory) {
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: accountUsageRefreshDiagnostics.lastSuccessfulAt,
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: category,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
+    }
+
+    private func publishAccountUsageNextDeadline(_ deadline: Date?) {
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: accountUsageRefreshDiagnostics.lastSuccessfulAt,
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: accountUsageRefreshDiagnostics.failureCategory,
+            nextDeadline: deadline,
+            isRefreshing: accountUsageRefreshDiagnostics.isRefreshing
+        )
     }
 
     private func writeAccountUsageCache(_ accountUsage: CodexAccountUsageSnapshot) async {
@@ -3365,27 +3524,10 @@ public final class DirectorAppModel: ObservableObject {
               let permit = presentationCachePermit,
               !isDeletingDerivedData else { return }
         do {
-            // The permit already binds this cache writer to the current
-            // database identity. Do not re-open SQLite for an account-only
-            // tick; a stale permit is rejected atomically by the cache actor.
-            guard let existing = try await snapshotStore.read() else { return }
-            let updated = PresentationSnapshot(
-                schemaVersion: existing.schemaVersion,
-                identity: existing.identity,
-                classificationRevision: existing.classificationRevision,
-                window: existing.window,
-                generatedAt: existing.generatedAt,
-                lastSourceCheckAt: existing.lastSourceCheckAt,
-                lastIndexCompletedAt: existing.lastIndexCompletedAt,
-                statisticsThrough: existing.statisticsThrough,
-                quota: existing.quota,
-                home: existing.home,
-                accountUsage: accountUsage,
-                failureCount: existing.failureCount,
-                nextRetryAt: existing.nextRetryAt,
-                refreshSchedule: existing.refreshSchedule
-            )
-            try await snapshotStore.write(updated, permit: permit)
+            // The actor performs one atomic field update. A full projection
+            // cannot land between a separate read and write and be replaced by
+            // an older account-only copy.
+            try await snapshotStore.updateAccountUsage(accountUsage, permit: permit)
         } catch {
             // Cache persistence is best effort for the optional menu-bar DTO;
             // a successful live reading remains available for this process.
@@ -3563,6 +3705,15 @@ public final class DirectorAppModel: ObservableObject {
         isDeletingDerivedData = true
         defer { isDeletingDerivedData = false }
         lifecycleEpoch &+= 1
+        accountUsageAttemptSequence &+= 1
+        accountUsageRequestCoordinator.cancelAll()
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            lastSuccessfulAt: accountUsageRefreshDiagnostics.lastSuccessfulAt,
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: accountUsageRefreshDiagnostics.failureCategory,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
         quotaHistoryDataGeneration &+= 1
         forEachQuotaHistoryController { $0.derivedDataWillDelete() }
         // Derived-index deletion preserves the independent history file, but
@@ -3633,6 +3784,12 @@ public final class DirectorAppModel: ObservableObject {
         accountUsageSnapshot = nil
         accountUsageRefreshScheduler?.updateSnapshot(nil)
         accountUsageError = nil
+        accountUsageRefreshDiagnostics = AccountUsageRefreshDiagnostics(
+            latestAttemptAt: accountUsageRefreshDiagnostics.latestAttemptAt,
+            failureCategory: accountUsageRefreshDiagnostics.failureCategory,
+            nextDeadline: accountUsageRefreshDiagnostics.nextDeadline,
+            isRefreshing: false
+        )
         presentationHomeSummary = nil
         quotaSourceID = nil
         sourceDataLastCheckedAt = nil

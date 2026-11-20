@@ -151,12 +151,44 @@ public struct SettingsView: View {
                             }
                             section(ordinal: "05", titleKey: "settings.diagnostics.title", fallback: "Diagnostics", tone: .teal) {
                                 labeledRow(t("settings.diagnostics.parser", "Parser version"), RolloutEventDecoder.parserVersion)
+                                let quotaDiagnostics = model.accountUsageRefreshDiagnostics
+                                labeledRow(
+                                    t("settings.diagnostics.quotaStatus", "Allowance refresh"),
+                                    quotaDiagnostics.isRefreshing
+                                        ? t("settings.diagnostics.quotaRefreshing", "Refreshing")
+                                        : t("settings.diagnostics.quotaIdle", "Idle")
+                                )
+                                labeledRow(
+                                    t("settings.diagnostics.quotaLastSuccess", "Last allowance success"),
+                                    diagnosticDate(quotaDiagnostics.lastSuccessfulAt)
+                                )
+                                labeledRow(
+                                    t("settings.diagnostics.quotaLastAttempt", "Latest allowance attempt"),
+                                    diagnosticDate(quotaDiagnostics.latestAttemptAt)
+                                )
+                                labeledRow(
+                                    t("settings.diagnostics.quotaFailure", "Latest allowance failure"),
+                                    quotaFailureLabel(quotaDiagnostics.failureCategory)
+                                )
+                                labeledRow(
+                                    t("settings.diagnostics.quotaNextRefresh", "Next allowance refresh"),
+                                    diagnosticDate(quotaDiagnostics.nextDeadline)
+                                )
                                 if model.diagnosticsLoading {
                                     ProgressView(t("settings.diagnostics.loading", "Loading diagnostics…")).controlSize(.small)
                                 } else if let diagnostics = model.presentationDiagnostics {
                                     labeledRow(t("settings.diagnostics.coverage", "Coverage notices"), "\(diagnostics.parserCoverageFindingCount)")
                                     labeledRow(t("settings.diagnostics.sessions", "Indexed sessions"), "\(diagnostics.sessionCount)")
                                     labeledRow(t("settings.diagnostics.partial", "Partial sessions"), "\(diagnostics.partialCoverageSessionCount)")
+                                    let reasons = diagnostics.coverageReasonSessionCounts
+                                    labeledRow(t("settings.diagnostics.reason.decoder", "Decoder"), "\(reasons.decoder)")
+                                    labeledRow(t("settings.diagnostics.reason.unrecognized", "Unrecognized events"), "\(reasons.unrecognizedEvent)")
+                                    labeledRow(t("settings.diagnostics.reason.invocation", "Call attribution or extraction"), "\(reasons.invocationExtraction)")
+                                    labeledRow(t("settings.diagnostics.reason.token", "Token parsing"), "\(reasons.tokenUsage)")
+                                    labeledRow(t("settings.diagnostics.reason.legacy", "Unknown (older partial records)"), "\(reasons.legacyUnknown)")
+                                    Text(t("settings.diagnostics.reason.note", "Reason counts are affected sessions; one session may appear in more than one reason."))
+                                        .font(DirectorTypography.supporting)
+                                        .foregroundStyle(DirectorColor.textSecondary)
                                 } else {
                                     labeledRow(t("settings.diagnostics.coverage", "Coverage notices"), "—")
                                 }
@@ -237,6 +269,39 @@ public struct SettingsView: View {
         .labelsHidden()
         .fixedSize()
         .accessibilityValue(themeStore.theme == .light ? t("settings.appearance.light", "Light") : t("settings.appearance.dark", "Dark"))
+    }
+
+    private func diagnosticDate(_ date: Date?) -> String {
+        date.map { languageStore.localizer.date($0) }
+            ?? t("settings.index.notAvailable", "Not available")
+    }
+
+    private func quotaFailureLabel(_ category: AccountUsageRefreshFailureCategory?) -> String {
+        guard let category else {
+            return t("settings.diagnostics.quotaFailure.none", "None")
+        }
+        switch category {
+        case .unavailable:
+            return t("settings.diagnostics.quotaFailure.unavailable", "Source unavailable")
+        case .launchFailed:
+            return t("settings.diagnostics.quotaFailure.launchFailed", "Reader could not start")
+        case .timedOut:
+            return t("settings.diagnostics.quotaFailure.timedOut", "Timed out")
+        case .outputTooLarge:
+            return t("settings.diagnostics.quotaFailure.outputTooLarge", "Response too large")
+        case .malformedResponse:
+            return t("settings.diagnostics.quotaFailure.malformedResponse", "Malformed response")
+        case .protocolError:
+            return t("settings.diagnostics.quotaFailure.protocolError", "Protocol error")
+        case .invalidValue:
+            return t("settings.diagnostics.quotaFailure.invalidValue", "Invalid value")
+        case .incomplete:
+            return t("settings.diagnostics.quotaFailure.incomplete", "Incomplete response")
+        case .cancelled:
+            return t("settings.diagnostics.quotaFailure.cancelled", "Cancelled")
+        case .unknown:
+            return t("settings.diagnostics.quotaFailure.unknown", "Unknown")
+        }
     }
 
     private var indexStatus: String {

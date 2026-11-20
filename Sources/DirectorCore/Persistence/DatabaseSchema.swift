@@ -9,6 +9,21 @@ public enum DatabaseSchema {
     /// Bumped only by an approved migration.
     public static let currentVersion = 6
 
+    /// Additive schema extension intentionally kept compatible with schema 6.
+    /// Older Director builds ignore this derived table; newer builds create it
+    /// on open without forcing a source rebuild or changing the rollout parser.
+    private static let coverageDiagnosticsStatements: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS session_coverage_diagnostics (
+            session_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY(session_id, reason),
+            FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_session_coverage_reason ON session_coverage_diagnostics(reason)",
+    ]
+
     public static let createStatements: [String] = [
         """
         CREATE TABLE IF NOT EXISTS resources (
@@ -192,9 +207,15 @@ public enum DatabaseSchema {
     /// Applies the schema inside a transaction; idempotent.
     public static func apply(to connection: SQLiteConnection) throws {
         let version = connection.userVersion()
-        guard version < currentVersion else { return }
         try connection.beginTransactionOrThrow()
         do {
+            for statement in coverageDiagnosticsStatements where !connection.exec(statement) {
+                throw SQLiteError.statementFailed(connection.lastErrorMessage())
+            }
+            guard version < currentVersion else {
+                try connection.commitOrThrow()
+                return
+            }
             if version >= 1 {
                 let info = try connection.prepare("PRAGMA table_info(calls)")
                 var hasEvidence = false

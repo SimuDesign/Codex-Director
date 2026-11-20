@@ -181,7 +181,7 @@ final class ResourceScannerTests: XCTestCase {
         XCTAssertTrue(isolated.projectSkillPhysicalPaths.isEmpty)
         XCTAssertEqual(isolated.unavailableProjectRootIDs, [projectRoot.id])
         XCTAssertEqual(isolated.output.historyScanBatch.scopes.first?.coverage, .unavailable)
-        XCTAssertEqual(isolated.output.projects.first?.available, false)
+        XCTAssertEqual(isolated.output.projects.first?.available, true)
     }
 
     func testTwoBlockedProjectsSaturateGateWhileThirdFailsBusyAndGlobalStillPublishes() async throws {

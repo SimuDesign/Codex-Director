@@ -1003,6 +1003,70 @@ final class AccountUsageRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(wake.lastScheduledDate, clock.value.addingTimeInterval(5))
     }
 
+    func testAccountLaneDrainsCancelledTransportBeforeAdmittingReplacement() async {
+        let coordinator = AccountUsageRequestCoordinator()
+        let firstEntered = PauseSignal()
+        let cancellationObserved = PauseSignal()
+        let cleanupReleased = PauseGate()
+        let secondEntered = PauseSignal()
+        let starts = Counter()
+        let first = Task { @MainActor in
+            await coordinator.request(intent: .passive) {
+                starts.increment(); await firstEntered.signal()
+                return await withTaskCancellationHandler {
+                    await cleanupReleased.wait(); return .cancelled
+                } onCancel: { Task { await cancellationObserved.signal() } }
+            }
+        }
+        let didEnterFirst = await waitFor(firstEntered)
+        XCTAssertTrue(didEnterFirst)
+        coordinator.cancelPassive()
+        let didObserveCancellation = await waitFor(cancellationObserved)
+        XCTAssertTrue(didObserveCancellation)
+        let second = Task { @MainActor in
+            await coordinator.request(intent: .explicit) {
+                starts.increment(); await secondEntered.signal(); return .succeeded
+            }
+        }
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(starts.value, 1)
+        let secondStartedBeforeCleanup = await secondEntered.isFired
+        XCTAssertFalse(secondStartedBeforeCleanup)
+        await cleanupReleased.resumeAll()
+        let firstResult = await first.value
+        let secondResult = await second.value
+        XCTAssertEqual(firstResult, .cancelled)
+        XCTAssertEqual(secondResult, .succeeded)
+        XCTAssertEqual(starts.value, 2)
+    }
+
+    func testAccountLaneCoalescesPassiveAndExplicitEntriesIntoOneReader() async {
+        let coordinator = AccountUsageRequestCoordinator()
+        let entered = PauseSignal()
+        let release = PauseGate()
+        let starts = Counter()
+        let first = Task { @MainActor in
+            await coordinator.request(intent: .passive) {
+                starts.increment(); await entered.signal(); await release.wait(); return .succeeded
+            }
+        }
+        let didEnter = await waitFor(entered)
+        XCTAssertTrue(didEnter)
+        let second = Task { @MainActor in
+            await coordinator.request(intent: .explicit) { .failed }
+        }
+        let third = Task { @MainActor in
+            await coordinator.request(intent: .passive) { .unavailable }
+        }
+        await Task.yield()
+        await release.resumeAll()
+        let firstResult = await first.value
+        let secondResult = await second.value
+        let thirdResult = await third.value
+        XCTAssertEqual([firstResult, secondResult, thirdResult], [.succeeded, .succeeded, .succeeded])
+        XCTAssertEqual(starts.value, 1)
+    }
+
     private func makeMonitor(
         clock: ClockBox,
         bundle: BundleIdentifierBox,

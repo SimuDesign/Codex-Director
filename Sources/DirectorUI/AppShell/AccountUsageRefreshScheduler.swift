@@ -25,6 +25,45 @@ public struct AccountUsageRefreshPolicy: Equatable, Sendable {
     }
 }
 
+/// Privacy-safe, in-process evidence for the account allowance refresh lane.
+/// It never contains account identity, command output, credentials, or raw
+/// protocol content. The last successful snapshot itself remains persisted by
+/// the existing presentation-cache path; attempt/failure details are volatile.
+public enum AccountUsageRefreshFailureCategory: String, Equatable, Sendable {
+    case unavailable
+    case launchFailed
+    case timedOut
+    case outputTooLarge
+    case malformedResponse
+    case protocolError
+    case invalidValue
+    case incomplete
+    case cancelled
+    case unknown
+}
+
+public struct AccountUsageRefreshDiagnostics: Equatable, Sendable {
+    public let lastSuccessfulAt: Date?
+    public let latestAttemptAt: Date?
+    public let failureCategory: AccountUsageRefreshFailureCategory?
+    public let nextDeadline: Date?
+    public let isRefreshing: Bool
+
+    public init(
+        lastSuccessfulAt: Date? = nil,
+        latestAttemptAt: Date? = nil,
+        failureCategory: AccountUsageRefreshFailureCategory? = nil,
+        nextDeadline: Date? = nil,
+        isRefreshing: Bool = false
+    ) {
+        self.lastSuccessfulAt = lastSuccessfulAt
+        self.latestAttemptAt = latestAttemptAt
+        self.failureCategory = failureCategory
+        self.nextDeadline = nextDeadline
+        self.isRefreshing = isRefreshing
+    }
+}
+
 public struct AccountUsageSystemState: Equatable, Sendable {
     static let codexRefreshInterval: TimeInterval = 60
     static let departureRefreshInterval: TimeInterval = 2 * 60
@@ -344,11 +383,17 @@ public final class AccountUsageRefreshScheduler: ObservableObject {
     public typealias Clock = @Sendable () -> Date
     public typealias Refresh = @MainActor @Sendable () async -> RefreshResult
     public typealias CancelScheduledRefresh = @MainActor @Sendable () -> Void
+    public typealias DeadlineChange = @MainActor @Sendable (Date?) -> Void
 
     public let initialGrace: TimeInterval
     public private(set) var isEnabled = false
     public private(set) var isPaused = false
-    public private(set) var nextDueDate: Date?
+    public private(set) var nextDueDate: Date? {
+        didSet {
+            guard oldValue != nextDueDate else { return }
+            deadlineChange(nextDueDate)
+        }
+    }
     public private(set) var nextWakeDate: Date?
     public private(set) var failureAttempt = 0
     public private(set) var scheduledRefreshCount = 0
@@ -369,6 +414,7 @@ public final class AccountUsageRefreshScheduler: ObservableObject {
     private let wakeScheduler: AccountUsageWakeScheduling
     private let refresh: Refresh
     private let cancelScheduledRefresh: CancelScheduledRefresh
+    private let deadlineChange: DeadlineChange
     private var snapshot: CodexAccountUsageSnapshot?
     private var refreshTask: Task<Void, Never>?
     private var generation: UInt64 = 0
@@ -387,7 +433,8 @@ public final class AccountUsageRefreshScheduler: ObservableObject {
         initialGrace: TimeInterval = 5,
         snapshot: CodexAccountUsageSnapshot? = nil,
         refresh: @escaping Refresh,
-        cancelScheduledRefresh: @escaping CancelScheduledRefresh = {}
+        cancelScheduledRefresh: @escaping CancelScheduledRefresh = {},
+        deadlineChange: @escaping DeadlineChange = { _ in }
     ) {
         self.clock = clock
         self.systemState = systemState
@@ -396,6 +443,7 @@ public final class AccountUsageRefreshScheduler: ObservableObject {
         self.snapshot = snapshot
         self.refresh = refresh
         self.cancelScheduledRefresh = cancelScheduledRefresh
+        self.deadlineChange = deadlineChange
         // Do not read aggregate activity or power state until the menu-bar
         // preference explicitly enables and starts the scheduler.
         self.lastState = AccountUsageSystemState()
@@ -468,6 +516,14 @@ public final class AccountUsageRefreshScheduler: ObservableObject {
     public func recordExternalResult(_ result: RefreshResult) {
         guard isStarted, isEnabled else { return }
         guard !isRefreshing else { return }
+        handle(result, generation: generation)
+    }
+
+    /// Records the single result produced by the dedicated coalesced account
+    /// lane. Unlike an ordinary external result, this is valid while the
+    /// passive scheduler is awaiting that same lane.
+    func recordCoordinatedResult(_ result: RefreshResult) {
+        guard isStarted, isEnabled else { return }
         handle(result, generation: generation)
     }
 

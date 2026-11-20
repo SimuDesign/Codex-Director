@@ -329,6 +329,13 @@ final class IndexingCoordinatorTests: XCTestCase {
         XCTAssertEqual(afterResources.map(\.id), beforeResources.map(\.id))
         XCTAssertEqual(afterProjects.map(\.id), [root.id])
         XCTAssertEqual(afterProjects.first?.available, false)
+
+        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+        try "---\nname: project-skill\n---\n".write(
+            to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        _ = try await makeCoordinator(store: store).run(configuration: config)
+        let restoredProjects = try await store.fetchAllProjects()
+        XCTAssertEqual(restoredProjects.first?.available, true)
     }
 
     func testLargeSessionIndexesToCompletion() async throws {
@@ -1316,7 +1323,7 @@ final class IndexingCoordinatorTests: XCTestCase {
         _ = try await coordinator.run(configuration: config)
         let before = try await store.fetchCheckpoint(sourceFileID: file.lastPathComponent)
         let padding = #"{"type":"response_item","payload":{"type":"message","text":"\#(String(repeating: "x", count: 1_100_000))"}}"#
-        try append([padding, callLine(callID: "second", name: "read"), outputLine(callID: "second")], to: file)
+        try append([malformedTokenLine(), padding, callLine(callID: "second", name: "read"), outputLine(callID: "second")], to: file)
         let progress = ProgressBox()
         let task = Task {
             try await coordinator.run(configuration: config) { event in
@@ -1331,10 +1338,14 @@ final class IndexingCoordinatorTests: XCTestCase {
         let cancelledCalls = try await store.fetchCalls(sessionID: "cancel-child")
         XCTAssertEqual(cancelledCheckpoint, before)
         XCTAssertEqual(cancelledCalls.count, 1)
+        let cancelledDiagnostics = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(cancelledDiagnostics.coverageReasonSessionCounts.tokenUsage, 0)
         _ = try await coordinator.run(configuration: config)
         let retriedCalls = try await store.fetchCalls(sessionID: "cancel-child")
         XCTAssertEqual(retriedCalls.count, 2)
         XCTAssertEqual(Set(retriedCalls.map(\.id)).count, 2)
+        let retriedDiagnostics = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(retriedDiagnostics.coverageReasonSessionCounts.tokenUsage, 1)
     }
 
     private var fixturesResourcesRoot: URL {
@@ -1765,7 +1776,7 @@ final class IndexingCoordinatorTests: XCTestCase {
         XCTAssertEqual(retainedProjectResource.contentFingerprint, beforeProjectResource.contentFingerprint)
         XCTAssertEqual(retainedProjectResource.lastSeenAt, beforeProjectResource.lastSeenAt)
         XCTAssertNotEqual(updatedGlobal.contentFingerprint, beforeResources.first { $0.name == "global-tool" }?.contentFingerprint)
-        XCTAssertFalse(afterProject.available)
+        XCTAssertTrue(afterProject.available)
         XCTAssertEqual(afterProject.lastSeenAt, beforeProject.lastSeenAt)
         XCTAssertEqual(result.capabilityHistoryStatus?.baselineCount, 2)
         XCTAssertEqual(result.capabilityHistoryStatus?.eventCount, 1)
@@ -1925,7 +1936,10 @@ final class IndexingCoordinatorTests: XCTestCase {
                 && $0.relationKind == relationKind
         })
         let retainedProjects = try await store.fetchAllProjects()
-        XCTAssertEqual(retainedProjects.first { $0.id == projectRoot.id }?.available, false)
+        // The project directory itself remains verified and readable. A
+        // companion relation timeout makes relationship coverage partial; it
+        // must not rewrite the last verified project availability.
+        XCTAssertEqual(retainedProjects.first { $0.id == projectRoot.id }?.available, true)
         XCTAssertEqual(retainedResult.capabilityHistoryStatus?.eventCount, 0)
         blocker.release()
         var released = await waitUntil { gate.activeWorkerCountForTesting == 0 }
@@ -2459,6 +2473,44 @@ final class IndexingCoordinatorTests: XCTestCase {
 
     private func malformedTokenLine() -> String {
         #"{"type":"event_msg","timestamp":"2026-08-15T04:12:06.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1}}}}"#
+    }
+
+    func testCoverageDiagnosticsAggregateFixedPrivacySafeReasonsPerSession() async throws {
+        let store = try makeStore()
+        let active = try tempDirectory("coverage-diagnostics")
+        let url = active.appendingPathComponent("session-diagnostics.jsonl")
+        try write(
+            [
+                metaLine(id: "session:diagnostics"),
+                "not-json",
+                #"{"type":"future_event","timestamp":"2026-08-15T04:12:05.000Z","payload":{}}"#,
+                callLine(callID: "missing-result", name: "read"),
+                malformedTokenLine(),
+            ],
+            to: url
+        )
+        let coordinator = makeCoordinator(store: store)
+        let config = configuration(activeRoots: [active])
+        try await coordinator.run(configuration: config)
+
+        let partial = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(partial.partialCoverageSessionCount, 1)
+        XCTAssertEqual(partial.coverageReasonSessionCounts.decoder, 1)
+        XCTAssertEqual(partial.coverageReasonSessionCounts.unrecognizedEvent, 1)
+        XCTAssertEqual(partial.coverageReasonSessionCounts.invocationExtraction, 1)
+        XCTAssertEqual(partial.coverageReasonSessionCounts.tokenUsage, 1)
+        XCTAssertEqual(partial.coverageReasonSessionCounts.legacyUnknown, 0)
+
+        // A full clean replacement removes the derived causes; no historical
+        // source replay is required solely to backfill older sessions.
+        try write(
+            [metaLine(id: "session:diagnostics"), callLine(callID: "ok", name: "read"), outputLine(callID: "ok")],
+            to: url
+        )
+        try await coordinator.run(configuration: config)
+        let clean = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(clean.partialCoverageSessionCount, 0)
+        XCTAssertEqual(clean.coverageReasonSessionCounts, .zero)
     }
 
     func testInvocationIssueMakesPersistedSessionCoveragePartial() async throws {

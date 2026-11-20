@@ -103,6 +103,54 @@ final class DatabaseStoreTests: XCTestCase {
         XCTAssertEqual(count_calls, 0)
         let count_resources = try await store.count("resources");
         XCTAssertEqual(count_resources, 0)
+        let coverageColumns = Set((try await store.schemaColumns())
+            .filter { $0.table == "session_coverage_diagnostics" }
+            .map(\.column))
+        XCTAssertEqual(coverageColumns, ["session_id", "reason"])
+    }
+
+    func testReadOnlyLegacyDatabaseWithoutReasonTableReportsPartialAsUnknown() async throws {
+        let url = try tempDatabaseURL()
+        do {
+            guard let connection = SQLiteConnection(url: url) else {
+                return XCTFail("could not open temporary SQLite database")
+            }
+            XCTAssertTrue(connection.exec("CREATE TABLE presentation_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))
+            XCTAssertTrue(connection.exec("INSERT INTO presentation_metadata VALUES ('database_epoch','legacy-epoch'),('data_generation','1')"))
+            XCTAssertTrue(connection.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, coverage TEXT NOT NULL)"))
+            XCTAssertTrue(connection.exec("INSERT INTO sessions VALUES ('legacy-session','partial')"))
+            XCTAssertTrue(connection.exec("CREATE TABLE review_findings (rule_id TEXT NOT NULL)"))
+            connection.setUserVersion(DatabaseSchema.currentVersion)
+        }
+
+        let legacyReader = try DatabaseStore(url: url, readOnly: true)
+        let diagnostics = try await legacyReader.fetchPresentationDiagnostics()
+        XCTAssertEqual(diagnostics.partialCoverageSessionCount, 1)
+        XCTAssertEqual(diagnostics.coverageReasonSessionCounts.legacyUnknown, 1)
+        XCTAssertEqual(diagnostics.coverageReasonSessionCounts.decoder, 0)
+    }
+
+    func testCurrentSchemaOpenAddsReasonTableWithoutVersionOrParserMigration() async throws {
+        let url = try tempDatabaseURL()
+        do {
+            guard let connection = SQLiteConnection(url: url) else {
+                return XCTFail("could not open temporary SQLite database")
+            }
+            XCTAssertTrue(connection.exec("CREATE TABLE presentation_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))
+            XCTAssertTrue(connection.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY)"))
+            connection.setUserVersion(DatabaseSchema.currentVersion)
+        }
+
+        let store = try DatabaseStore(url: url)
+        let coverageColumns = Set((try await store.schemaColumns())
+            .filter { $0.table == "session_coverage_diagnostics" }
+            .map(\.column))
+        XCTAssertEqual(coverageColumns, ["session_id", "reason"])
+        guard let reader = SQLiteConnection(url: url, readOnly: true) else {
+            return XCTFail("could not reopen temporary SQLite database")
+        }
+        XCTAssertEqual(reader.userVersion(), DatabaseSchema.currentVersion)
+        XCTAssertEqual(RolloutEventDecoder.parserVersion, "1.4.2")
     }
 
     func testReopenExistingDatabase() async throws {
@@ -146,6 +194,40 @@ final class DatabaseStoreTests: XCTestCase {
         XCTAssertEqual(count_resources, 0)
     }
 
+    func testSessionWriteFailureRollsBackCoverageDiagnosticsWithDerivedRows() async throws {
+        let store = try makeStore()
+        let usage = try TokenUsage(
+            inputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+            outputTokens: 1, reasoningOutputTokens: 0, totalTokens: 2,
+            coverage: .partial
+        )
+        let batch = PersistedSessionBatch(
+            session: TaskSummary(
+                id: "session:rollback", projectID: nil, startedAt: epoch,
+                endedAt: nil, status: .running, coverage: .partial,
+                parserVersion: "1.4.2", sourceFileID: "rollback.jsonl", title: nil
+            ),
+            calls: [],
+            tokenSnapshots: [TokenUsageSnapshot(
+                id: "token:orphan", sessionID: "session:other",
+                capturedAt: epoch, usage: usage
+            )],
+            quotaSnapshots: [], findings: [],
+            coverageDiagnostics: [.tokenUsage]
+        )
+        do {
+            try await store.replaceSession(batch, resetExisting: true)
+            XCTFail("expected foreign-key failure")
+        } catch {
+            // The token row fails after the session and diagnostic writes;
+            // every derived row must still roll back together.
+        }
+        let sessionCount = try await store.count("sessions")
+        let diagnosticCount = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(sessionCount, 0)
+        XCTAssertEqual(diagnosticCount, 0)
+    }
+
     func testCascadeSessionDeletionOnlyInsideDerivedDB() async throws {
         let store = try makeStore()
         try await store.replaceSession(sampleBatch())
@@ -156,6 +238,8 @@ final class DatabaseStoreTests: XCTestCase {
         XCTAssertEqual(count_calls, 0)
         let count_token_usage_snapshots = try await store.count("token_usage_snapshots");
         XCTAssertEqual(count_token_usage_snapshots, 0)
+        let count_coverage_diagnostics = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(count_coverage_diagnostics, 0)
         // Quota snapshots are not session-scoped and remain untouched.
         let count_quota_snapshots = try await store.count("quota_snapshots");
         XCTAssertEqual(count_quota_snapshots, 1)
@@ -190,10 +274,89 @@ final class DatabaseStoreTests: XCTestCase {
         XCTAssertEqual(count_sessions, 0)
         let count_calls = try await store.count("calls");
         XCTAssertEqual(count_calls, 0)
+        let count_coverage_diagnostics = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(count_coverage_diagnostics, 0)
         // Rebuild works after wipe.
         try await store.replaceSession(sampleBatch())
         let count_sessions_after_rebuild = try await store.count("sessions");
         XCTAssertEqual(count_sessions_after_rebuild, 1)
+    }
+
+    func testCoverageDiagnosticsAreIdempotentSessionPresenceAndResetWithFullParse() async throws {
+        let store = try makeStore()
+        let partial = PersistedSessionBatch(
+            session: TaskSummary(
+                id: "session:coverage", projectID: nil, startedAt: epoch,
+                endedAt: nil, status: .running, coverage: .partial,
+                parserVersion: "1.4.2", sourceFileID: "synthetic.jsonl", title: nil
+            ),
+            calls: [], tokenSnapshots: [], quotaSnapshots: [], findings: [],
+            coverageDiagnostics: [.decoder, .tokenUsage]
+        )
+        try await store.replaceSession(partial, resetExisting: true)
+        // A replayed append is harmless: diagnostics are presence per session,
+        // not occurrence counters that can double-count a retried segment.
+        try await store.replaceSession(partial)
+        let first = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(first.partialCoverageSessionCount, 1)
+        XCTAssertEqual(first.coverageReasonSessionCounts.decoder, 1)
+        XCTAssertEqual(first.coverageReasonSessionCounts.tokenUsage, 1)
+        XCTAssertEqual(first.coverageReasonSessionCounts.invocationExtraction, 0)
+        let initialDiagnosticRowCount = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(initialDiagnosticRowCount, 2)
+
+        let appended = PersistedSessionBatch(
+            session: partial.session,
+            calls: [], tokenSnapshots: [], quotaSnapshots: [], findings: [],
+            coverageDiagnostics: [.invocationExtraction]
+        )
+        try await store.replaceSession(appended)
+        let merged = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(merged.coverageReasonSessionCounts.decoder, 1)
+        XCTAssertEqual(merged.coverageReasonSessionCounts.tokenUsage, 1)
+        XCTAssertEqual(merged.coverageReasonSessionCounts.invocationExtraction, 1)
+
+        let complete = PersistedSessionBatch(
+            session: TaskSummary(
+                id: "session:coverage", projectID: nil, startedAt: epoch,
+                endedAt: epoch, status: .completed, coverage: .complete,
+                parserVersion: "1.4.2", sourceFileID: "synthetic.jsonl", title: nil
+            ),
+            calls: [], tokenSnapshots: [], quotaSnapshots: [], findings: []
+        )
+        try await store.replaceSession(complete, resetExisting: true)
+        let reset = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(reset.partialCoverageSessionCount, 0)
+        XCTAssertEqual(reset.coverageReasonSessionCounts, .zero)
+        let resetDiagnosticRowCount = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(resetDiagnosticRowCount, 0)
+    }
+
+    func testLegacyPartialSessionRemainsUnknownWhenIncrementalReasonArrives() async throws {
+        let store = try makeStore()
+        let legacy = PersistedSessionBatch(
+            session: TaskSummary(
+                id: "session:legacy", projectID: nil, startedAt: epoch,
+                endedAt: nil, status: .unknown, coverage: .partial,
+                parserVersion: "1.4.2", sourceFileID: "legacy.jsonl", title: nil
+            ),
+            calls: [], tokenSnapshots: [], quotaSnapshots: [], findings: []
+        )
+        try await store.replaceSession(legacy, resetExisting: true)
+        let beforeAppend = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(beforeAppend.coverageReasonSessionCounts.legacyUnknown, 1)
+
+        let incremental = PersistedSessionBatch(
+            session: legacy.session,
+            calls: [], tokenSnapshots: [], quotaSnapshots: [], findings: [],
+            coverageDiagnostics: [.tokenUsage]
+        )
+        try await store.replaceSession(incremental)
+        let afterAppend = try await store.fetchPresentationDiagnostics()
+        XCTAssertEqual(afterAppend.coverageReasonSessionCounts.legacyUnknown, 1)
+        XCTAssertEqual(afterAppend.coverageReasonSessionCounts.tokenUsage, 1)
+        let diagnosticRowCount = try await store.count("session_coverage_diagnostics")
+        XCTAssertEqual(diagnosticRowCount, 2)
     }
 
     func testRelationshipIndexMarkerIsIndependentAndClearedByDerivedDataDeletion() async throws {

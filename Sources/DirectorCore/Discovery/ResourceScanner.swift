@@ -62,6 +62,7 @@ struct IsolatedResourceDiscovery: Sendable {
     let output: DiscoveryOutput
     let projectSkillPhysicalPaths: [ProjectSkillPhysicalPath]
     let unavailableProjectRootIDs: Set<String>
+    let transientUnavailableProjectRootIDs: Set<String>
 }
 
 /// Read-only capability discovery over explicit scan roots.
@@ -370,6 +371,7 @@ public struct ResourceScanner: Sendable {
 
         var physicalPaths: [ProjectSkillPhysicalPath] = []
         var unavailableRootIDs = Set<String>()
+        var transientUnavailableRootIDs = Set<String>()
         for root in roots where root.kind == .projects {
             let job = await projectReadGate.perform(root: root) {
                 scanner(for: [root]).projectScanJob(root: root)
@@ -384,19 +386,24 @@ public struct ResourceScanner: Sendable {
                     // Without it the fresh project result cannot safely join
                     // runtime alias de-duplication, so publish no fresh rows.
                     unavailableRootIDs.insert(root.id)
-                    outputs.append(unavailableProjectOutput(for: root))
+                    outputs.append(unavailableProjectOutput(
+                        for: root,
+                        available: result.output.projects.first(where: { $0.id == root.id })?.available ?? false
+                    ))
                 }
             case .failure(.cancelled):
                 throw CancellationError()
             case .failure:
                 unavailableRootIDs.insert(root.id)
+                transientUnavailableRootIDs.insert(root.id)
                 outputs.append(unavailableProjectOutput(for: root))
             }
         }
         return IsolatedResourceDiscovery(
             output: merge(outputs),
             projectSkillPhysicalPaths: physicalPaths,
-            unavailableProjectRootIDs: unavailableRootIDs
+            unavailableProjectRootIDs: unavailableRootIDs,
+            transientUnavailableProjectRootIDs: transientUnavailableRootIDs
         )
     }
 
@@ -446,7 +453,7 @@ public struct ResourceScanner: Sendable {
         )
     }
 
-    private func unavailableProjectOutput(for root: ScanRoot) -> DiscoveryOutput {
+    private func unavailableProjectOutput(for root: ScanRoot, available: Bool = false) -> DiscoveryOutput {
         DiscoveryOutput(
             resources: [],
             issues: [DiscoveryIssue(
@@ -457,7 +464,7 @@ public struct ResourceScanner: Sendable {
             projects: [CapabilityProject(
                 id: root.id,
                 name: root.url.lastPathComponent,
-                available: false
+                available: available
             )],
             historyScanBatch: CapabilityHistoryScanBatch(
                 observedAt: nowProvider(),

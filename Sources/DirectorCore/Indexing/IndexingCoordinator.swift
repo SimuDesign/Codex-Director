@@ -188,6 +188,19 @@ public actor IndexingCoordinator {
         var combinedResources = discovery.resources
         var combinedProvenance = discovery.provenance
         var combinedProjects = discovery.projects
+        let previousProjectsByID = Dictionary(uniqueKeysWithValues: previousProjects.map { ($0.id, $0) })
+        combinedProjects = combinedProjects.map { project in
+            guard isolatedDiscovery.transientUnavailableProjectRootIDs.contains(project.id),
+                  let previous = previousProjectsByID[project.id] else {
+                return project
+            }
+            return CapabilityProject(
+                id: project.id,
+                name: previous.name,
+                available: previous.available,
+                lastSeenAt: previous.lastSeenAt
+            )
+        }
         var combinedRelations = discovery.relations
         var companionIssueCount = 0
         var transientRoots: [String: URL] = [:]
@@ -443,15 +456,6 @@ public actor IndexingCoordinator {
         }
         if !failedCompanionRootIDs.isEmpty {
             resultResourceCoverage = resultResourceCoverage.dominating(with: .partial)
-            combinedProjects = combinedProjects.map { project in
-                guard failedCompanionRootIDs.contains(project.id) else { return project }
-                return CapabilityProject(
-                    id: project.id,
-                    name: project.name,
-                    available: false,
-                    lastSeenAt: project.lastSeenAt
-                )
-            }
         }
         // A discovery output may contain a useful positive subset while one
         // approved scope could not be enumerated or read. Keep the last
@@ -1251,6 +1255,22 @@ public actor IndexingCoordinator {
             tokenSnapshots: accumulation.tokens.snapshots
         )
         let merged = priorCoverage.map { CoverageState.mergedCoverage($0, coverage) } ?? coverage
+        let hasPartialTokenSnapshot = accumulation.tokens.snapshots.contains {
+            $0.usage.coverage == .partial
+        }
+        var coverageDiagnostics: Set<SessionCoverageDiagnosticReason> = []
+        if accumulation.decoderIssueCount > 0 {
+            coverageDiagnostics.insert(.decoder)
+        }
+        if accumulation.unknownEvents > 0 {
+            coverageDiagnostics.insert(.unrecognizedEvent)
+        }
+        if !accumulation.invocation.issues.isEmpty {
+            coverageDiagnostics.insert(.invocationExtraction)
+        }
+        if !accumulation.tokens.issues.isEmpty || hasPartialTokenSnapshot {
+            coverageDiagnostics.insert(.tokenUsage)
+        }
 
         return PersistedSessionBatch(
             session: TaskSummary(
@@ -1267,7 +1287,8 @@ public actor IndexingCoordinator {
             calls: accumulation.invocation.calls,
             tokenSnapshots: accumulation.tokens.snapshots,
             quotaSnapshots: accumulation.tokens.quotas,
-            findings: []
+            findings: [],
+            coverageDiagnostics: coverageDiagnostics
         )
     }
 
