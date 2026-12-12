@@ -244,6 +244,123 @@ final class IndexingCoordinatorTests: XCTestCase {
         XCTAssertEqual(after.map(\.id), prior.map(\.id))
     }
 
+    func testCoordinatorReloadsProjectRegistryBetweenRunsAndRetainsVerifiedRootsOnMalformedRead() async throws {
+        let store = try makeStore()
+        let container = try tempDirectory("project-registry-reload")
+        let firstProject = container.appendingPathComponent("first-project", isDirectory: true)
+        let secondProject = container.appendingPathComponent("second-project", isDirectory: true)
+        let registryURL = container.appendingPathComponent("config.toml")
+
+        func createProject(_ url: URL, skillNames: [String]) throws {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try "Project instructions\n".write(
+                to: url.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8
+            )
+            for name in skillNames {
+                let directory = url.appendingPathComponent(".agents/skills/\(name)", isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try "---\nname: \(name)\n---\nSynthetic project Skill.\n".write(
+                    to: directory.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8
+                )
+            }
+        }
+
+        let firstSkill = "first-project-skill"
+        let secondSkills = (1...7).map { "registered-skill-\($0)" }
+        try createProject(firstProject, skillNames: [firstSkill])
+        try createProject(secondProject, skillNames: secondSkills)
+
+        func writeRegistry(_ paths: [URL]) throws {
+            let tables = paths.map { "[projects.\"\($0.standardizedFileURL.path)\"]\ntrust_level = \"trusted\"" }
+            try (tables.joined(separator: "\n") + "\n").write(
+                to: registryURL, atomically: true, encoding: .utf8
+            )
+        }
+
+        try writeRegistry([firstProject])
+        let configuration = IndexingCoordinator.Configuration(
+            scanRoots: [], activeSessionRoots: [], archivedSessionRoot: nil
+        )
+        let coordinator = IndexingCoordinator(store: store, projectRegistryURL: registryURL)
+
+        _ = try await coordinator.run(configuration: configuration)
+        let firstResources = try await store.fetchAllResources()
+        let firstRootID = CodexProjectRegistryReader.stableProjectID(for: firstProject.path)
+        XCTAssertTrue(firstResources.contains { $0.name == firstSkill && $0.projectID == firstRootID })
+        XCTAssertFalse(firstResources.contains { secondSkills.contains($0.name) })
+
+        // Keep the same coordinator, database and app configuration. The next
+        // full refresh must take a fresh project registry snapshot.
+        try writeRegistry([firstProject, secondProject])
+        _ = try await coordinator.run(configuration: configuration)
+        let updatedResources = try await store.fetchAllResources()
+        let secondRootID = CodexProjectRegistryReader.stableProjectID(for: secondProject.path)
+        XCTAssertEqual(updatedResources.filter { $0.kind == .skill && $0.projectID == secondRootID }.count, 7)
+        XCTAssertTrue(secondSkills.allSatisfy { name in
+            updatedResources.contains { $0.kind == .skill && $0.name == name && $0.projectID == secondRootID }
+        })
+        XCTAssertTrue(updatedResources.contains { $0.name == firstSkill && $0.projectID == firstRootID })
+
+        let stableResourceIDs = Set(updatedResources.filter { $0.projectID != nil }.map(\.id))
+        try "[projects.\"/tmp/broken\"\n".write(to: registryURL, atomically: true, encoding: .utf8)
+        let degraded = try await coordinator.run(configuration: configuration)
+        let retainedResources = try await store.fetchAllResources()
+        XCTAssertEqual(degraded.resourceCoverage, .partial)
+        XCTAssertGreaterThanOrEqual(degraded.discoveryIssueCount, 1)
+        XCTAssertEqual(Set(retainedResources.filter { $0.projectID != nil }.map(\.id)), stableResourceIDs)
+
+        try FileManager.default.removeItem(at: registryURL)
+        try FileManager.default.createDirectory(at: registryURL, withIntermediateDirectories: true)
+        let nonRegular = try await coordinator.run(configuration: configuration)
+        let retainedAfterNonRegular = try await store.fetchAllResources()
+        XCTAssertEqual(nonRegular.resourceCoverage, .partial)
+        XCTAssertEqual(Set(retainedAfterNonRegular.filter { $0.projectID != nil }.map(\.id)), stableResourceIDs)
+    }
+
+    func testValidEmptyRegistryRemovesOldProjectsAndMissingFreshRegistryKeepsGlobalScanAvailable() async throws {
+        let store = try makeStore()
+        let container = try tempDirectory("empty-project-registry")
+        let project = container.appendingPathComponent("project", isDirectory: true)
+        let skill = project.appendingPathComponent(".agents/skills/project-skill", isDirectory: true)
+        let global = container.appendingPathComponent("global", isDirectory: true)
+        let globalSkill = global.appendingPathComponent("global-skill", isDirectory: true)
+        let registryURL = container.appendingPathComponent("config.toml")
+        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: globalSkill, withIntermediateDirectories: true)
+        try "---\nname: project-skill\n---\n".write(
+            to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8
+        )
+        try "---\nname: global-skill\n---\n".write(
+            to: globalSkill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8
+        )
+        try "[projects.\"\(project.path)\"]\n".write(to: registryURL, atomically: true, encoding: .utf8)
+
+        let projectID = CodexProjectRegistryReader.stableProjectID(for: project.path)
+        let coordinator = IndexingCoordinator(store: store, projectRegistryURL: registryURL)
+        let configuration = IndexingCoordinator.Configuration(
+            scanRoots: [ScanRoot(id: "global", url: global, scope: .global, kind: .skills)],
+            activeSessionRoots: [], archivedSessionRoot: nil
+        )
+        _ = try await coordinator.run(configuration: configuration)
+        let seededResources = try await store.fetchAllResources()
+        XCTAssertTrue(seededResources.contains { $0.projectID == projectID })
+
+        // A verified empty registry is an intentional state transition and
+        // follows the existing source-inventory removal semantics.
+        try "[projects]\n".write(to: registryURL, atomically: true, encoding: .utf8)
+        _ = try await coordinator.run(configuration: configuration)
+        let afterRemoval = try await store.fetchAllResources()
+        XCTAssertFalse(afterRemoval.contains { $0.projectID == projectID })
+        XCTAssertTrue(afterRemoval.contains { $0.kind == .skill && $0.name == "global-skill" })
+
+        let freshStore = try makeStore()
+        let missingURL = container.appendingPathComponent("fresh-config.toml")
+        let freshCoordinator = IndexingCoordinator(store: freshStore, projectRegistryURL: missingURL)
+        _ = try await freshCoordinator.run(configuration: configuration)
+        let freshResources = try await freshStore.fetchAllResources()
+        XCTAssertTrue(freshResources.contains { $0.name == "global-skill" })
+    }
+
     func testPartialCapabilityScopeUpdatesReliablePositiveAndRetainsAbsentRowsEvidenceAndRelation() async throws {
         let store = try makeStore()
         let source = try tempDirectory("partial-capability-root")

@@ -63,6 +63,10 @@ public struct IndexingResult: Sendable, Equatable {
 ///   never corrupts a committed checkpoint.
 public actor IndexingCoordinator {
 
+    private struct ProjectRegistryUnavailable: LocalizedError {
+        var errorDescription: String? { "project_registry_unavailable" }
+    }
+
     public struct Configuration: Sendable {
         public let scanRoots: [ScanRoot]
         public let activeSessionRoots: [URL]
@@ -91,6 +95,11 @@ public actor IndexingCoordinator {
     private var extractor = InvocationExtractor()
     private let tokenParser = TokenUsageParser()
     private let runtimeDiscovery: CodexRuntimeDiscovery?
+    /// When supplied by the app, the Codex project registry is re-read once
+    /// before each complete source pass. Injected/static test configurations
+    /// leave this nil and retain their established behavior.
+    private let projectRegistryURL: URL?
+    private var lastVerifiedProjectRoots: [ScanRoot]?
     /// Injectable clock so Review Lite stale-quota tests are deterministic.
     private let nowProvider: @Sendable () -> Date
     private let sourceObserver: (@Sendable (SourceIndexPhase) -> Void)?
@@ -101,6 +110,7 @@ public actor IndexingCoordinator {
         store: DatabaseStore,
         fileSystem: FileSystemClient = FileSystemClient(),
         runtimeDiscovery: CodexRuntimeDiscovery? = nil,
+        projectRegistryURL: URL? = nil,
         capabilityHistoryService: CapabilityHistoryCoordinator? = nil,
         projectReadGate: ProjectSourceReadGate = ProjectSourceReadGate(),
         now: @escaping @Sendable () -> Date = { Date() },
@@ -109,6 +119,8 @@ public actor IndexingCoordinator {
         self.store = store
         self.fileSystem = fileSystem
         self.runtimeDiscovery = runtimeDiscovery
+        self.projectRegistryURL = projectRegistryURL
+        self.lastVerifiedProjectRoots = nil
         self.capabilityHistoryService = capabilityHistoryService
         self.projectReadGate = projectReadGate
         self.nowProvider = now
@@ -135,8 +147,10 @@ public actor IndexingCoordinator {
     ) async throws -> IndexingResult {
         sourceObserver?(.started)
         do {
+            let (runConfiguration, projectRegistryWasStale) = try await configurationForRun(configuration)
             let result = try await runImplementation(
-                configuration: configuration,
+                configuration: runConfiguration,
+                projectRegistryWasStale: projectRegistryWasStale,
                 onCapabilityHistoryStatus: onCapabilityHistoryStatus,
                 progress: progress
             )
@@ -153,6 +167,7 @@ public actor IndexingCoordinator {
 
     private func runImplementation(
         configuration: Configuration,
+        projectRegistryWasStale: Bool,
         onCapabilityHistoryStatus: (@Sendable (CapabilityHistoryStatus) async -> Void)?,
         progress: @escaping @Sendable (IndexingProgress) -> Void
     ) async throws -> IndexingResult {
@@ -457,6 +472,9 @@ public actor IndexingCoordinator {
         if !failedCompanionRootIDs.isEmpty {
             resultResourceCoverage = resultResourceCoverage.dominating(with: .partial)
         }
+        if projectRegistryWasStale {
+            resultResourceCoverage = resultResourceCoverage.dominating(with: .partial)
+        }
         // A discovery output may contain a useful positive subset while one
         // approved scope could not be enumerated or read. Keep the last
         // verified rows for that scope instead of treating the partial subset
@@ -695,12 +713,68 @@ public actor IndexingCoordinator {
             cancelled: cancelled,
             runtimeCoverage: runtimeCoverage,
             runtimeIssueCount: runtimeIssues.count,
-            discoveryIssueCount: registry.issues.count + discovery.issues.count + companionIssueCount,
+            discoveryIssueCount: registry.issues.count + discovery.issues.count + companionIssueCount
+                + (projectRegistryWasStale ? 1 : 0),
             resourceCoverage: resultResourceCoverage,
             runtimePluginInventoryAvailable: runtimePluginInventoryAvailable,
             runtimePluginPackagesAvailable: runtimePluginPackagesAvailable,
             capabilityHistoryStatus: capabilityHistoryStatus
         )
+    }
+
+    /// Captures one immutable project-root snapshot for the whole indexing
+    /// pass. A valid empty registry is authoritative and may prune removed
+    /// projects. An unreadable or malformed registry never becomes empty: use
+    /// a prior verified snapshot with partial coverage, or fail before any
+    /// inventory/database mutation if no safe snapshot exists.
+    private func configurationForRun(
+        _ configuration: Configuration
+    ) async throws -> (configuration: Configuration, registryWasStale: Bool) {
+        guard let projectRegistryURL else { return (configuration, false) }
+
+        let projectRoots: [ScanRoot]
+        let wasStale: Bool
+        switch CodexProjectRegistryReader(fileSystem: fileSystem).readRoots(from: projectRegistryURL) {
+        case .success(let currentRoots):
+            lastVerifiedProjectRoots = currentRoots
+            projectRoots = currentRoots
+            wasStale = false
+        case .failure(let readError):
+            if let lastVerifiedProjectRoots {
+                projectRoots = lastVerifiedProjectRoots
+                wasStale = true
+            } else {
+                let configuredProjectRoots = configuration.scanRoots.filter { $0.kind == .projects }
+                if !configuredProjectRoots.isEmpty {
+                    // AppContainer builds these from the same verified reader
+                    // during bootstrap. They are a valid fallback if the file
+                    // changes or becomes unreadable before the first pass.
+                    lastVerifiedProjectRoots = configuredProjectRoots
+                    projectRoots = configuredProjectRoots
+                    wasStale = true
+                } else if readError == .notFound,
+                          (try await store.fetchAllProjects()).isEmpty {
+                    // Codex may not yet have created config.toml on a fresh
+                    // install. This is the only absent-file case treated as
+                    // an empty registry.
+                    lastVerifiedProjectRoots = []
+                    projectRoots = []
+                    wasStale = false
+                } else {
+                    throw ProjectRegistryUnavailable()
+                }
+            }
+        }
+
+        let stableRoots = configuration.scanRoots.filter { $0.kind != .projects }
+        let nextConfiguration = Configuration(
+            scanRoots: stableRoots + projectRoots,
+            activeSessionRoots: configuration.activeSessionRoots,
+            archivedSessionRoot: configuration.archivedSessionRoot,
+            classificationOverrides: configuration.classificationOverrides,
+            skillOwnershipRegistryURL: configuration.skillOwnershipRegistryURL
+        )
+        return (nextConfiguration, wasStale)
     }
 
     public func capabilityHistoryPage(

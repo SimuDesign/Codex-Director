@@ -103,9 +103,12 @@ struct AppContainer: Sendable {
         let overrideStore = ResourceClassificationOverrideStore()
         // The same application-scoped service joins the sole source refresh
         // chain once the derived database is available.
+        let projectRegistryURL = URL(fileURLWithPath: codexDir)
+            .appendingPathComponent("config.toml", isDirectory: false)
         let coordinator = IndexingCoordinator(
             store: store,
             runtimeDiscovery: runtimeDiscovery,
+            projectRegistryURL: projectRegistryURL,
             capabilityHistoryService: capabilityHistoryService
         )
         let configuration = defaultConfiguration(home: home, fileManager: fileManager, overrides: overrideStore.all())
@@ -209,7 +212,7 @@ struct AppContainer: Sendable {
         ]
         for path in projectPaths(fromConfigAt: URL(fileURLWithPath: codexDir + "/config.toml")) {
             scanRoots.append(ScanRoot(
-                id: stableProjectID(path),
+                id: CodexProjectRegistryReader.stableProjectID(for: path),
                 url: URL(fileURLWithPath: path),
                 scope: .project,
                 kind: .projects
@@ -224,26 +227,13 @@ struct AppContainer: Sendable {
         )
     }
 
-    private static func stableProjectID(_ path: String) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in URL(fileURLWithPath: path).standardizedFileURL.path.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x0000_0100_0000_01b3
-        }
-        return "project-\(String(format: "%016llx", hash))"
-    }
-
-    /// Reads `[projects."<path>"]` section headers from config.toml.
+    /// Reads the narrow, verified project table snapshot used by Codex.
     static func projectPaths(fromConfigAt url: URL) -> [String] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        var paths: [String] = []
-        for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("[projects.\"") else { continue }
-            let inner = trimmed.dropFirst("[projects.\"".count)
-            guard let end = inner.firstIndex(of: "\"") else { continue }
-            paths.append(String(inner[..<end]))
+        switch CodexProjectRegistryReader().readProjectPaths(from: url) {
+        case .success(let paths):
+            return paths
+        case .failure:
+            return []
         }
-        return paths
     }
 }
