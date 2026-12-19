@@ -100,6 +100,8 @@ public actor IndexingCoordinator {
     /// leave this nil and retain their established behavior.
     private let projectRegistryURL: URL?
     private var lastVerifiedProjectRoots: [ScanRoot]?
+    private let desktopProjectReader: (any CodexDesktopProjectInventoryReading)?
+    private var lastVerifiedDesktopProjectRoots: [ScanRoot]?
     /// Injectable clock so Review Lite stale-quota tests are deterministic.
     private let nowProvider: @Sendable () -> Date
     private let sourceObserver: (@Sendable (SourceIndexPhase) -> Void)?
@@ -111,6 +113,7 @@ public actor IndexingCoordinator {
         fileSystem: FileSystemClient = FileSystemClient(),
         runtimeDiscovery: CodexRuntimeDiscovery? = nil,
         projectRegistryURL: URL? = nil,
+        desktopProjectReader: (any CodexDesktopProjectInventoryReading)? = nil,
         capabilityHistoryService: CapabilityHistoryCoordinator? = nil,
         projectReadGate: ProjectSourceReadGate = ProjectSourceReadGate(),
         now: @escaping @Sendable () -> Date = { Date() },
@@ -121,6 +124,8 @@ public actor IndexingCoordinator {
         self.runtimeDiscovery = runtimeDiscovery
         self.projectRegistryURL = projectRegistryURL
         self.lastVerifiedProjectRoots = nil
+        self.desktopProjectReader = desktopProjectReader
+        self.lastVerifiedDesktopProjectRoots = nil
         self.capabilityHistoryService = capabilityHistoryService
         self.projectReadGate = projectReadGate
         self.nowProvider = now
@@ -147,10 +152,11 @@ public actor IndexingCoordinator {
     ) async throws -> IndexingResult {
         sourceObserver?(.started)
         do {
-            let (runConfiguration, projectRegistryWasStale) = try await configurationForRun(configuration)
+            let (runConfiguration, projectRegistryWasStale, preserveUnscannedProjects) = try await configurationForRun(configuration)
             let result = try await runImplementation(
                 configuration: runConfiguration,
                 projectRegistryWasStale: projectRegistryWasStale,
+                preserveUnscannedProjects: preserveUnscannedProjects,
                 onCapabilityHistoryStatus: onCapabilityHistoryStatus,
                 progress: progress
             )
@@ -168,6 +174,7 @@ public actor IndexingCoordinator {
     private func runImplementation(
         configuration: Configuration,
         projectRegistryWasStale: Bool,
+        preserveUnscannedProjects: Bool,
         onCapabilityHistoryStatus: (@Sendable (CapabilityHistoryStatus) async -> Void)?,
         progress: @escaping @Sendable (IndexingProgress) -> Void
     ) async throws -> IndexingResult {
@@ -558,6 +565,35 @@ public actor IndexingCoordinator {
                     || !targetRoots.isDisjoint(with: failedCompanionRootIDs)
             })
         }
+        if preserveUnscannedProjects {
+            // Project IDs cannot safely be reversed into paths. A failed desktop
+            // inventory must not prune previously verified projects that were
+            // absent from this pass, even after a process restart. Keep their
+            // existing rows without opening or guessing any source paths.
+            let scannedProjectIDs = Set(configuration.scanRoots.filter { $0.kind == .projects }.map(\.id))
+            let retained = previousResources.filter {
+                guard let projectID = $0.projectID else { return false }
+                return !scannedProjectIDs.contains(projectID)
+            }
+            let retainedIDs = Set(retained.map(\.id))
+            let existingIDs = Set(combinedResources.map(\.id))
+            combinedResources.append(contentsOf: retained.filter { !existingIDs.contains($0.id) })
+            let existingProvenance = Set(combinedProvenance.map(\.id))
+            combinedProvenance.append(contentsOf: previousProvenance.filter {
+                retainedIDs.contains($0.resourceID) && !existingProvenance.contains($0.id)
+            })
+            let allIDs = Set(combinedResources.map(\.id))
+            let existingRelations = Set(combinedRelations.map(\.id))
+            combinedRelations.append(contentsOf: previousRelations.filter {
+                (retainedIDs.contains($0.sourceResourceID) || retainedIDs.contains($0.targetResourceID))
+                    && allIDs.contains($0.sourceResourceID) && allIDs.contains($0.targetResourceID)
+                    && !existingRelations.contains($0.id)
+            })
+            let existingProjects = Set(combinedProjects.map(\.id))
+            combinedProjects.append(contentsOf: previousProjects.filter {
+                !scannedProjectIDs.contains($0.id) && !existingProjects.contains($0.id)
+            })
+        }
         let unavailableProjectRootIDsForReview = Set(
             discovery.historyScanBatch.scopes.compactMap { scope in
                 scope.rootKind == .projects && scope.coverage != .complete
@@ -729,43 +765,60 @@ public actor IndexingCoordinator {
     /// inventory/database mutation if no safe snapshot exists.
     private func configurationForRun(
         _ configuration: Configuration
-    ) async throws -> (configuration: Configuration, registryWasStale: Bool) {
-        guard let projectRegistryURL else { return (configuration, false) }
+    ) async throws -> (configuration: Configuration, registryWasStale: Bool, preserveUnscannedProjects: Bool) {
+        guard let projectRegistryURL else { return (configuration, false, false) }
 
-        let projectRoots: [ScanRoot]
-        let wasStale: Bool
+        let configRoots: [ScanRoot]
+        var wasStale = false
+        var preserveUnscanned = false
         switch CodexProjectRegistryReader(fileSystem: fileSystem).readRoots(from: projectRegistryURL) {
         case .success(let currentRoots):
             lastVerifiedProjectRoots = currentRoots
-            projectRoots = currentRoots
-            wasStale = false
+            configRoots = currentRoots
         case .failure(let readError):
             if let lastVerifiedProjectRoots {
-                projectRoots = lastVerifiedProjectRoots
+                configRoots = lastVerifiedProjectRoots
                 wasStale = true
             } else {
-                let configuredProjectRoots = configuration.scanRoots.filter { $0.kind == .projects }
-                if !configuredProjectRoots.isEmpty {
-                    // AppContainer builds these from the same verified reader
-                    // during bootstrap. They are a valid fallback if the file
-                    // changes or becomes unreadable before the first pass.
-                    lastVerifiedProjectRoots = configuredProjectRoots
-                    projectRoots = configuredProjectRoots
+                let configured = configuration.scanRoots.filter { $0.kind == .projects }
+                if !configured.isEmpty {
+                    lastVerifiedProjectRoots = configured
+                    configRoots = configured
                     wasStale = true
-                } else if readError == .notFound,
-                          (try await store.fetchAllProjects()).isEmpty {
-                    // Codex may not yet have created config.toml on a fresh
-                    // install. This is the only absent-file case treated as
-                    // an empty registry.
-                    lastVerifiedProjectRoots = []
-                    projectRoots = []
-                    wasStale = false
+                } else if readError == .notFound {
+                    let existingProjects = try await store.fetchAllProjects()
+                    if existingProjects.isEmpty {
+                        if desktopProjectReader == nil { lastVerifiedProjectRoots = [] }
+                    } else {
+                        guard desktopProjectReader != nil else { throw ProjectRegistryUnavailable() }
+                        // A missing config after restart is not evidence that
+                        // previously configured projects were removed.
+                        wasStale = true
+                        preserveUnscanned = true
+                    }
+                    configRoots = []
                 } else {
                     throw ProjectRegistryUnavailable()
                 }
             }
         }
 
+        var desktopRoots: [ScanRoot] = []
+        if let desktopProjectReader {
+            do {
+                desktopRoots = try await desktopProjectReader.readRoots()
+                try Task.checkCancellation()
+                lastVerifiedDesktopProjectRoots = desktopRoots
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw CancellationError() }
+                desktopRoots = lastVerifiedDesktopProjectRoots ?? []
+                wasStale = true
+                preserveUnscanned = true
+            }
+        }
+        var seen = Set<String>()
+        let projectRoots = (configRoots + desktopRoots).filter { seen.insert($0.id).inserted }
         let stableRoots = configuration.scanRoots.filter { $0.kind != .projects }
         let nextConfiguration = Configuration(
             scanRoots: stableRoots + projectRoots,
@@ -774,7 +827,7 @@ public actor IndexingCoordinator {
             classificationOverrides: configuration.classificationOverrides,
             skillOwnershipRegistryURL: configuration.skillOwnershipRegistryURL
         )
-        return (nextConfiguration, wasStale)
+        return (nextConfiguration, wasStale, preserveUnscanned)
     }
 
     public func capabilityHistoryPage(

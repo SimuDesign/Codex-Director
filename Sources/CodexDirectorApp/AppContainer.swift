@@ -109,6 +109,10 @@ struct AppContainer: Sendable {
             store: store,
             runtimeDiscovery: runtimeDiscovery,
             projectRegistryURL: projectRegistryURL,
+            desktopProjectReader: CodexDesktopProjectReading(
+                executableURL: runtimeStatus.isUsable ? runtimeStatus.executableURL : nil,
+                homeDirectory: URL(fileURLWithPath: home)
+            ),
             capabilityHistoryService: capabilityHistoryService
         )
         let configuration = defaultConfiguration(home: home, fileManager: fileManager, overrides: overrideStore.all())

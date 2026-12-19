@@ -110,6 +110,14 @@ revision. There is no per-row SQL, unbounded all-history summary or causal score
 
 If no usable runtime is available, filesystem inventory continues without runtime discovery. Capability export records plugin inventory as incomplete instead of claiming that zero plugins are installed.
 
+Each source refresh combines configured project roots from `config.toml` with
+local roots reported by Codex desktop's read-only `project/list` app-server
+method. The two sources share the existing path-derived project identity and
+the same project Agent and Skill scanner. Projects with no local roots are
+outside the filesystem inventory. A failed desktop read preserves previously
+observed project inventory until a complete read can confirm removal. The
+project list does not persist desktop project metadata or absolute paths.
+
 Runtime discovery timestamps are sampled on each discovery pass. Production
 plugin inventory uses the located Codex executable's short-lived, read-only
 app-server `plugin/installed` request, not the CLI marketplace catalog. The

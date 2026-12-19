@@ -2795,3 +2795,64 @@ final class IndexingCoordinatorTests: XCTestCase {
         XCTAssertEqual(historyPage.events.map(\.kind), [.modified])
     }
 }
+
+private actor SyntheticDesktopProjectReader: CodexDesktopProjectInventoryReading {
+    var roots: [ScanRoot]?
+    init(_ roots: [ScanRoot]?) { self.roots = roots }
+    func update(_ roots: [ScanRoot]?) { self.roots = roots }
+    func readRoots() async throws -> [ScanRoot] {
+        guard let roots else { throw CodexDesktopProjectReadError.unavailable }
+        return roots
+    }
+}
+
+extension IndexingCoordinatorTests {
+    func testDesktopProjectsRefreshAndFailurePreservesInventoryAcrossRestart() async throws {
+        let store = try makeStore()
+        let directory = try tempDirectory("desktop-projects")
+        let configURL = directory.appendingPathComponent("config.toml")
+        try "# No configured projects\n".write(to: configURL, atomically: true, encoding: .utf8)
+        let project = directory.appendingPathComponent("local-project", isDirectory: true)
+        let skill = project.appendingPathComponent(".agents/skills/local-skill", isDirectory: true)
+        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+        try "---\nname: local-skill\n---\nSynthetic skill.\n".write(
+            to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8
+        )
+        let root = ScanRoot(id: CodexProjectRegistryReader.stableProjectID(for: project.path),
+                            url: project, scope: .project, kind: .projects)
+        let reader = SyntheticDesktopProjectReader([])
+        let configuration = IndexingCoordinator.Configuration(
+            scanRoots: [], activeSessionRoots: [], archivedSessionRoot: nil
+        )
+        let coordinator = IndexingCoordinator(store: store, projectRegistryURL: configURL, desktopProjectReader: reader)
+        _ = try await coordinator.run(configuration: configuration)
+        await reader.update([root])
+        _ = try await coordinator.run(configuration: configuration)
+        let added = try await store.fetchAllResources()
+        XCTAssertTrue(added.contains { $0.name == "local-skill" && $0.projectID == root.id })
+
+        // An unavailable endpoint after restart cannot reconstruct old paths
+        // from IDs and must preserve the previously observed project.
+        await reader.update(nil)
+        let restarted = IndexingCoordinator(store: store, projectRegistryURL: configURL, desktopProjectReader: reader)
+        let failed = try await restarted.run(configuration: configuration)
+        let retained = try await store.fetchAllResources()
+        XCTAssertNotEqual(failed.resourceCoverage, .complete)
+        XCTAssertTrue(retained.contains { $0.name == "local-skill" && $0.projectID == root.id })
+
+        // A missing config after restart is not an authoritative empty
+        // registry, even if the desktop endpoint successfully returns empty.
+        try FileManager.default.removeItem(at: configURL)
+        await reader.update([])
+        let missingConfig = IndexingCoordinator(store: store, projectRegistryURL: configURL, desktopProjectReader: reader)
+        _ = try await missingConfig.run(configuration: configuration)
+        let retainedWithoutConfig = try await store.fetchAllResources()
+        XCTAssertTrue(retainedWithoutConfig.contains { $0.name == "local-skill" && $0.projectID == root.id })
+
+        // A verified empty inventory is authoritative and can remove the root.
+        try "# No configured projects\n".write(to: configURL, atomically: true, encoding: .utf8)
+        _ = try await missingConfig.run(configuration: configuration)
+        let removed = try await store.fetchAllResources()
+        XCTAssertFalse(removed.contains { $0.projectID == root.id })
+    }
+}
