@@ -3407,12 +3407,19 @@ public final class DirectorAppModel: ObservableObject {
                   !isDeletingDerivedData else { return .cancelled }
 
             accountUsageReadRevision &+= 1
-            guard snapshot.hasUsableAllowance(at: nowProvider()) else {
+            let completedAt = nowProvider()
+            guard snapshot.capturedAt <= completedAt,
+                  snapshot.hasUsableAllowance(at: completedAt) else {
                 accountUsageError = "account_usage_incomplete"
                 publishAccountUsageFailure(.incomplete)
                 return .unavailable
             }
 
+            // Home rejects account observations newer than its presentation
+            // clock. Advance that clock before publishing the new account
+            // value so an account-only refresh cannot briefly fall back to
+            // the older indexed quota while the periodic monitor catches up.
+            presentationNow = completedAt
             accountUsageSnapshot = snapshot
             accountUsageError = nil
             publishAccountUsageSuccess(at: snapshot.capturedAt)

@@ -47,6 +47,127 @@ final class MenuBarRefreshTests: XCTestCase {
         XCTAssertEqual(model.accountUsageSnapshot?.capturedAt, clock.value)
     }
 
+    func testFreshAccountReadImmediatelyUpdatesHomeQuotaProjectionWithoutIndexing() async throws {
+        let stores = TestMemoryPreferences.makeStores()
+        let initialNow = Date(timeIntervalSince1970: 2_000_000_000)
+        let clock = MenuBarTestClock(initialNow)
+        let response = try JSONSerialization.data(withJSONObject: [
+            "id": 2,
+            "result": ["rateLimits": [
+                "primary": [
+                    "usedPercent": 8,
+                    "windowDurationMins": 10_080,
+                    "resetsAt": initialNow.addingTimeInterval(8 * 86_400).timeIntervalSince1970
+                ],
+                "secondary": [
+                    "usedPercent": 18,
+                    "windowDurationMins": 300,
+                    "resetsAt": initialNow.addingTimeInterval(3_600).timeIntervalSince1970
+                ]
+            ]]
+        ])
+        let reading = CodexAccountUsageReading(
+            transport: { _, _, _, _ in
+                clock.advance(by: 20)
+                return response
+            },
+            executableURL: URL(fileURLWithPath: "/synthetic/codex"),
+            now: { clock.value }
+        )
+        let model = DirectorAppModel(
+            classificationOverrides: stores.0,
+            evaluationStore: stores.1,
+            nowProvider: { clock.value },
+            menuBarPreferences: MenuBarPreferences(memoryEnabled: true),
+            accountUsageReading: reading
+        )
+        let indexedWeekly = try QuotaSnapshot(
+            id: "indexed-weekly",
+            capturedAt: initialNow.addingTimeInterval(-10),
+            windowMinutes: 10_080,
+            usedPercent: 45,
+            resetsAt: initialNow.addingTimeInterval(8 * 86_400),
+            limitID: "codex",
+            limitName: "codex",
+            confidence: .exact
+        )
+        let overview = QuotaOverviewSnapshot(
+            identity: PresentationIdentity(databaseEpoch: "synthetic", dataGeneration: 1),
+            window: CapabilityQueryWindow(
+                start: initialNow.addingTimeInterval(-86_400),
+                end: initialNow.addingTimeInterval(86_400),
+                timeZone: TimeZone(secondsFromGMT: 0)!
+            ),
+            coverage: .complete,
+            sources: [QuotaOverviewSourceSnapshot(
+                id: "id:codex",
+                name: "codex",
+                current: indexedWeekly,
+                daily: [QuotaOverviewDay(
+                    day: initialNow,
+                    observation: indexedWeekly,
+                    usedPercentDelta: 12
+                )]
+            )]
+        )
+
+        XCTAssertEqual(model.presentationNow, initialNow)
+        XCTAssertNil(model.lastIndexCompletedAt)
+
+        let outcome = await model.refreshMenuBarIfNeeded()
+        XCTAssertEqual(outcome, .completed)
+
+        let accountUsage = try XCTUnwrap(model.accountUsageSnapshot)
+        XCTAssertEqual(accountUsage.capturedAt, clock.value)
+        XCTAssertEqual(model.presentationNow, clock.value)
+        let home = QuotaOverviewModel(
+            snapshot: overview,
+            accountUsage: accountUsage,
+            now: model.presentationNow,
+            calendar: Calendar(identifier: .gregorian),
+            selectedSourceID: "id:codex"
+        )
+        XCTAssertEqual(home.remainingPercent, 92)
+        XCTAssertEqual(home.currentObservation?.id, "live-account-10080")
+        XCTAssertEqual(home.shortRemainingPercent, 82)
+        XCTAssertEqual(home.shortCurrentObservation?.id, "live-account-300")
+        XCTAssertEqual(home.dailySnapshots.first?.usedPercent, 12)
+        XCTAssertNil(model.lastIndexCompletedAt)
+    }
+
+    func testFutureAccountReadDoesNotAdvanceHomePresentationClock() async throws {
+        let stores = TestMemoryPreferences.makeStores()
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let clock = MenuBarTestClock(now)
+        let response = try JSONSerialization.data(withJSONObject: [
+            "id": 2,
+            "result": ["rateLimits": ["primary": [
+                "usedPercent": 8,
+                "windowDurationMins": 10_080,
+                "resetsAt": now.addingTimeInterval(8 * 86_400).timeIntervalSince1970
+            ]]]
+        ])
+        let reading = CodexAccountUsageReading(
+            transport: { _, _, _, _ in response },
+            executableURL: URL(fileURLWithPath: "/synthetic/codex"),
+            now: { clock.value.addingTimeInterval(1) }
+        )
+        let model = DirectorAppModel(
+            classificationOverrides: stores.0,
+            evaluationStore: stores.1,
+            nowProvider: { clock.value },
+            menuBarPreferences: MenuBarPreferences(memoryEnabled: true),
+            accountUsageReading: reading
+        )
+
+        let outcome = await model.refreshMenuBarIfNeeded()
+        XCTAssertEqual(outcome, .completed)
+
+        XCTAssertNil(model.accountUsageSnapshot)
+        XCTAssertEqual(model.presentationNow, now)
+        XCTAssertEqual(model.accountUsageError, "account_usage_incomplete")
+    }
+
     func testFailedAccountReadWithoutSnapshotRemainsUnavailable() async {
         let stores = TestMemoryPreferences.makeStores()
         let model = DirectorAppModel(
